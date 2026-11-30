@@ -114,6 +114,59 @@ def grenzen_aktuell(last, anlage, speicher, kosten, standort, kwp_max, speicher_
             rk.optimum_grenze(t_sp, "speicher_kwh", anlage.leistung_kwp))
 
 
+# ---------------------------------------------------------------------------
+# Diagramme: feste Ansicht ohne Verschieben und Scroll-Zoom (Altair ohne .interactive()).
+# Zum Vergrößern gibt es dort, wo es sinnvoll ist, einen Bereichs-Slider.
+# ---------------------------------------------------------------------------
+# Feste Farben, damit dieselbe Größe in jedem Diagramm gleich aussieht
+FARBEN = {"PV-Erzeugung": "#f2a900", "PV direkt": "#f2a900", "Verbrauch": "#34495e",
+          "Batterie laden": "#2e9e5b", "Batterie entladen": "#7fcf9b", "aus Batterie": "#2e9e5b",
+          "Einspeisung": "#3a7bd5", "Netzbezug": "#d64545", "aus dem Netz": "#d64545"}
+
+
+def _farbe(spalten):
+    """Farbskala: bekannte Reihen fest, sonst Streamlit-Standard."""
+    spalten = list(spalten)
+    if all(s in FARBEN for s in spalten):
+        return alt.Scale(domain=spalten, range=[FARBEN[s] for s in spalten])
+    return alt.Scale(domain=spalten)
+
+
+def _lang(df_breit, x_name):
+    d = df_breit.copy()
+    d.index.name = x_name
+    return d.reset_index().melt(id_vars=x_name, var_name="Reihe", value_name="Wert")
+
+
+def linien(df_breit, x_titel, y_titel, x_typ="Q", x_format=None, hoehe=300, punkte=False):
+    """Liniendiagramm aus einer breiten Tabelle (Index = x, Spalten = Reihen)."""
+    d = _lang(df_breit, "x")
+    achse = alt.Axis(format=x_format, labelAngle=0) if x_format else alt.Axis(labelAngle=0)
+    tt_x = alt.Tooltip("x:T", title=x_titel, format=x_format) if x_typ == "T" else alt.Tooltip("x:Q", title=x_titel)
+    return alt.Chart(d).mark_line(point=punkte).encode(
+        x=alt.X(f"x:{x_typ}", title=x_titel, axis=achse),
+        y=alt.Y("Wert:Q", title=y_titel),
+        color=alt.Color("Reihe:N", title=None, scale=_farbe(df_breit.columns), legend=alt.Legend(orient="bottom")),
+        tooltip=[tt_x, alt.Tooltip("Reihe:N", title="Reihe"), alt.Tooltip("Wert:Q", title=y_titel, format=",.1f")],
+    ).properties(height=hoehe)
+
+
+def balken(df_breit, x_titel, y_titel, gestapelt=True, hoehe=300):
+    """Balkendiagramm (Index = Kategorie, z. B. Monat), gestapelt oder nebeneinander."""
+    d = _lang(df_breit, "x")
+    d["Reihenfolge"] = d["Reihe"].map({s: i for i, s in enumerate(df_breit.columns)})
+    kodierung = dict(
+        x=alt.X("x:O", title=x_titel, sort=list(df_breit.index), axis=alt.Axis(labelAngle=0)),
+        y=alt.Y("Wert:Q", title=y_titel, stack="zero" if gestapelt else None),
+        color=alt.Color("Reihe:N", title=None, scale=_farbe(df_breit.columns), legend=alt.Legend(orient="bottom")),
+        order=alt.Order("Reihenfolge:Q"),
+        tooltip=[alt.Tooltip("x:O", title=x_titel), alt.Tooltip("Reihe:N", title="Reihe"),
+                 alt.Tooltip("Wert:Q", title=y_titel, format=",.0f")])
+    if not gestapelt:
+        kodierung["xOffset"] = alt.XOffset("Reihe:N", sort=list(df_breit.columns))
+    return alt.Chart(d).mark_bar().encode(**kodierung).properties(height=hoehe)
+
+
 def grenz_diagramm(g, achse, titel_x, einheit, markierung):
     """Balken: zusätzlicher Gewinn je weiterer Einheit. Grün lohnt sich, rot nicht mehr."""
     d = g.dropna(subset=["zusatzgewinn_pro_einheit_eur"]).copy()
@@ -264,8 +317,8 @@ def schritt_1():
 
     with t_speicher:
         c1, c2 = st.columns(2)
-        c1.number_input("Größter Speicher, der in Frage kommt (kWh)", 0, 50, step=1, key=std("e_sp_max", 15),
-                        help="0 = ohne Speicher planen")
+        c1.number_input("Größter Speicher, der in Frage kommt (kWh)", 0, 100, step=1, key=std("e_sp_max", 30),
+                        help="Obergrenze für den Vorschlag. 0 = ohne Speicher planen")
         c2.slider("Speicherwirkungsgrad (%)", 50, 100, step=1,
                   key=std("e_wirkungsgrad", int(STD_SPEICHER.wirkungsgrad_prozent)),
                   help="Rundlauf-Wirkungsgrad (Laden + Entladen), steht im Datenblatt")
@@ -376,13 +429,13 @@ def schritt_2():
     sicht = tabelle[tabelle["speicher_kwh"].isin(sp_auswahl)]
     c1, c2 = st.columns(2)
     with c1:
-        st.line_chart(sicht.pivot(index="kwp", columns="speicher_kwh", values="kapitalwert_eur")
-                      .rename(columns=lambda s: f"{s:>3g} kWh Speicher"),
-                      x_label="PV-Leistung (kWp)", y_label="Gewinn über Nutzungsdauer (€)")
+        st.altair_chart(linien(sicht.pivot(index="kwp", columns="speicher_kwh", values="kapitalwert_eur")
+                               .rename(columns=lambda s: f"{s:g} kWh Speicher"),
+                               "PV-Leistung (kWp)", "Gewinn über Nutzungsdauer (€)"), width="stretch")
     with c2:
-        st.line_chart(sicht.pivot(index="kwp", columns="speicher_kwh", values="autarkiegrad_prozent")
-                      .rename(columns=lambda s: f"{s:>3g} kWh Speicher"),
-                      x_label="PV-Leistung (kWp)", y_label="Autarkiegrad (%)")
+        st.altair_chart(linien(sicht.pivot(index="kwp", columns="speicher_kwh", values="autarkiegrad_prozent")
+                               .rename(columns=lambda s: f"{s:g} kWh Speicher"),
+                               "PV-Leistung (kWp)", "Autarkiegrad (%)"), width="stretch")
     st.subheader("📉 Wo ist das Kosten-Nutzen-Optimum überschritten?")
     st.caption("Jeder Balken zeigt, wie viel Gewinn über die Nutzungsdauer die nächste kWp bzw. kWh noch "
                "zusätzlich bringt. Rote Balken heißen: Sie kostet mehr, als sie einspart.")
@@ -419,14 +472,15 @@ def schritt_2():
                                    int(ss.e_sp_max), ziel, ss.e_ladekw, 12)
         c1, c2 = st.columns(2)
         with c1:
-            st.line_chart(pd.DataFrame({f"Laden ab {ss.e_ladestart} Uhr": abends.set_index("km_pro_jahr")["kwp"],
-                                        "Laden ab 12 Uhr": mittags.set_index("km_pro_jahr")["kwp"]}),
-                          x_label="Fahrleistung (km/Jahr)", y_label="Beste PV-Leistung (kWp)")
+            st.altair_chart(linien(pd.DataFrame({f"Laden ab {ss.e_ladestart} Uhr": abends.set_index("km_pro_jahr")["kwp"],
+                                                 "Laden ab 12 Uhr": mittags.set_index("km_pro_jahr")["kwp"]}),
+                                   "Fahrleistung (km/Jahr)", "Beste PV-Leistung (kWp)", punkte=True), width="stretch")
         with c2:
-            st.line_chart(pd.DataFrame({f"Laden ab {ss.e_ladestart} Uhr":
-                                        abends.set_index("km_pro_jahr")["kapitalwert_eur"],
-                                        "Laden ab 12 Uhr": mittags.set_index("km_pro_jahr")["kapitalwert_eur"]}),
-                          x_label="Fahrleistung (km/Jahr)", y_label="Gewinn über Nutzungsdauer (€)")
+            st.altair_chart(linien(pd.DataFrame({f"Laden ab {ss.e_ladestart} Uhr":
+                                                 abends.set_index("km_pro_jahr")["kapitalwert_eur"],
+                                                 "Laden ab 12 Uhr": mittags.set_index("km_pro_jahr")["kapitalwert_eur"]}),
+                                   "Fahrleistung (km/Jahr)", "Gewinn über Nutzungsdauer (€)", punkte=True),
+                            width="stretch")
         zu_klein = abends[(abends["kwp"] > v["kwp"]) | (abends["speicher_kwh"] > v["speicher_kwh"])]
         if not zu_klein.empty:
             km = zu_klein["km_pro_jahr"].iloc[0]
@@ -480,7 +534,7 @@ def schritt_3():
                "Die Kacheln zeigen die Abweichung zum Vorschlag.")
     kwp_max = float(max(ss.e_kwp_max, v["kwp"]))
     sb.slider("PV-Leistung (kWp)", 0.5, kwp_max, step=0.5, key="f_kwp")
-    sb.slider("Speicherkapazität (kWh)", 0.0, float(max(ss.e_sp_max, v["speicher_kwh"], 1)), step=0.5,
+    sb.slider("Speicherkapazität (kWh)", 0.0, float(max(ss.e_sp_max, v["speicher_kwh"], 30)), step=0.5,
               key="f_speicher")
     sb.slider("Ausrichtung / Azimut (°)", -180, 180, step=5, key="f_azimut", help="0° = Süd, -90° = Ost, +90° = West")
     sb.slider("Neigung (°)", 0, 90, step=1, key="f_neigung")
@@ -586,7 +640,10 @@ def diagramme(bilanz, wi, speicher_kwh):
         standard_tag = tage[tage.dt.month == 6].iloc[0] if (tage.dt.month == 6).any() else tage.iloc[0]
         tag = st.date_input("Tag auswählen", standard_tag.date(),
                             min_value=tage.iloc[0].date(), max_value=tage.iloc[-1].date())
+        von, bis = st.slider("Ausschnitt vergrößern (Uhr)", 0, 24, (0, 24), step=1,
+                             help="Zieh die beiden Punkte zusammen, um einen Teil des Tages größer zu sehen.")
         tb = bilanz.loc[str(tag)]
+        tb = tb[(tb.index.hour >= von) & (tb.index.hour < bis)] if bis > von else tb.iloc[0:0]
         if tb.empty:
             st.warning("Für diesen Tag gibt es keine Daten.")
         else:
@@ -594,10 +651,16 @@ def diagramme(bilanz, wi, speicher_kwh):
                 columns={"pv": "PV-Erzeugung", "last": "Verbrauch", "laden": "Batterie laden",
                          "entladen": "Batterie entladen", "einspeisung": "Einspeisung",
                          "netzbezug": "Netzbezug"})
-            st.line_chart(leistung, y_label="Leistung (kW)")
+            st.altair_chart(linien(leistung, "Uhrzeit", "Leistung (kW)", x_typ="T", x_format="%H:%M"),
+                            width="stretch")
             if speicher_kwh > 0:
-                st.area_chart(tb["soc_prozent"].rename("Ladestand"), y_label="Ladestand Batterie (%)",
-                              height=200)
+                soc = tb["soc_prozent"].rename("Ladestand").rename_axis("x").reset_index()
+                st.altair_chart(alt.Chart(soc).mark_area(opacity=0.6, line=True).encode(
+                    x=alt.X("x:T", title="Uhrzeit", axis=alt.Axis(format="%H:%M", labelAngle=0)),
+                    y=alt.Y("Ladestand:Q", title="Ladestand Batterie (%)", scale=alt.Scale(domain=[0, 100])),
+                    tooltip=[alt.Tooltip("x:T", title="Uhrzeit", format="%H:%M"),
+                             alt.Tooltip("Ladestand:Q", format=".0f")]).properties(height=200),
+                    width="stretch")
             s = tb.sum()
             st.caption(f"Tagessumme: PV {zahl(s['pv'], 1)} kWh · Verbrauch {zahl(s['last'], 1)} kWh · "
                        f"Netzbezug {zahl(s['netzbezug'], 1)} kWh · Einspeisung {zahl(s['einspeisung'], 1)} kWh")
@@ -607,18 +670,20 @@ def diagramme(bilanz, wi, speicher_kwh):
             .resample("MS").sum()
         monat.index = monat.index.strftime("%m/%Y")
         st.subheader("Woher kommt der Strom?")
-        st.bar_chart(monat[["direktverbrauch", "entladen", "netzbezug"]].rename(
-            columns={"direktverbrauch": "PV direkt", "entladen": "aus Batterie",
-                     "netzbezug": "aus dem Netz"}), y_label="kWh pro Monat")
+        st.altair_chart(balken(monat[["direktverbrauch", "entladen", "netzbezug"]].rename(
+            columns={"direktverbrauch": "PV direkt", "entladen": "aus Batterie", "netzbezug": "aus dem Netz"}),
+            "Monat", "kWh pro Monat"), width="stretch")
         st.subheader("PV-Erzeugung und Verbrauch")
-        st.bar_chart(monat[["pv", "last"]].rename(columns={"pv": "PV-Erzeugung", "last": "Verbrauch"}),
-                     y_label="kWh pro Monat", stack=False)
+        st.altair_chart(balken(monat[["pv", "last"]].rename(columns={"pv": "PV-Erzeugung", "last": "Verbrauch"}),
+                               "Monat", "kWh pro Monat", gestapelt=False), width="stretch")
 
     with tab_geld:
         tabelle = wi["tabelle"]
-        st.line_chart(tabelle[["kumuliert_eur", "kumuliert_abgezinst_eur"]].rename(
+        verlauf = linien(tabelle[["kumuliert_eur", "kumuliert_abgezinst_eur"]].rename(
             columns={"kumuliert_eur": "kumuliert", "kumuliert_abgezinst_eur": "kumuliert, abgezinst"}),
-            x_label="Jahr", y_label="Überschuss (€)")
+            "Jahr", "Überschuss (€)", punkte=True)
+        null = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color="#888", strokeDash=[6, 4]).encode(y="y:Q")
+        st.altair_chart(verlauf + null, width="stretch")
         st.caption("Die Anlage hat sich amortisiert, sobald die Linie über 0 € steigt.")
         st.dataframe(tabelle.round(2))
 

@@ -134,3 +134,54 @@ def test_csv_einzelner_textwert_wird_aufgefuellt():
     s, w = rk.lastprofil_aus_csv(io.BytesIO("\n".join(zeilen).encode()))
     assert s.tolist() == pytest.approx([0.1, 0.2, 0.3])
     assert any("keine Zahl" in x for x in w)
+
+
+def test_standort_aus_plz():
+    kassel = rk.standort_aus_plz("34117")
+    assert kassel.name == "Raum Kassel"
+    assert sum(kassel.globalstrahlung_monat) == pytest.approx(sum(rk.Standort().globalstrahlung_monat), rel=0.01)
+    muenchen = rk.standort_aus_plz(" 80331 ")
+    kiel = rk.standort_aus_plz("24103")
+    assert muenchen.breitengrad < 49 and kiel.breitengrad > 54
+    assert sum(kiel.globalstrahlung_monat) < sum(kassel.globalstrahlung_monat) < sum(muenchen.globalstrahlung_monat)
+    w_m = rk.wetter_synthetisch(2025, muenchen)
+    w_k = rk.wetter_synthetisch(2025, kiel)
+    e_m = rk.pv_ertrag_stuendlich(w_m, rk.Anlage(leistung_kwp=1), muenchen)["pv_kwh"].sum()
+    e_k = rk.pv_ertrag_stuendlich(w_k, rk.Anlage(leistung_kwp=1), kiel)["pv_kwh"].sum()
+    assert e_m > e_k
+
+
+@pytest.mark.parametrize("plz, meldung", [("3411", "5 Ziffern"), ("abcde", "5 Ziffern"),
+                                          ("05123", "nicht vergeben"), ("", "5 Ziffern")])
+def test_plz_fehler(plz, meldung):
+    with pytest.raises(rk.EingabeFehler, match=meldung):
+        rk.standort_aus_plz(plz)
+
+
+def test_alle_plz_regionen_in_deutschland():
+    for name, breite, laenge in rk.PLZ_REGIONEN.values():
+        assert 47.2 < breite < 55.1 and 5.8 < laenge < 15.1, name
+
+
+def test_eigene_gesamtpreise(last):
+    e = rk.simulation(last)
+    kosten = rk.Kosten(preis_pv_gesamt_eur=11000, preis_speicher_gesamt_eur=5000,
+                       sonstige_kosten_eur=1500, einspeiseverguetung_eur_kwh=0.06)
+    wi = rk.wirtschaftlichkeit(e.kennzahlen, rk.Anlage(), rk.Speicher(), kosten)
+    assert wi["invest_pv_eur"] == 11000 and wi["invest_speicher_eur"] == 5000
+    assert wi["invest_sonstiges_eur"] == 1500 and wi["invest_eur"] == 17500
+    # Ohne Gesamtpreise gelten die Richtwerte, sonstige Kosten 0
+    std = e.wirtschaft
+    assert std["invest_eur"] == pytest.approx(10 * 1300 + 10 * 400)
+    assert std["invest_sonstiges_eur"] == 0
+    # niedrigere Einspeisevergütung -> weniger Ersparnis
+    weniger = rk.wirtschaftlichkeit(e.kennzahlen, rk.Anlage(), rk.Speicher(),
+                                    rk.Kosten(einspeiseverguetung_eur_kwh=0.0))
+    assert weniger["ersparnis_jahr1_eur"] < std["ersparnis_jahr1_eur"]
+
+
+def test_negative_preise_werden_abgelehnt():
+    with pytest.raises(rk.EingabeFehler, match="Speichers"):
+        rk.pruefe_parameter(rk.Anlage(), rk.Speicher(), rk.Kosten(preis_speicher_gesamt_eur=-1))
+    with pytest.raises(rk.EingabeFehler, match="Einspeisevergütung"):
+        rk.pruefe_parameter(rk.Anlage(), rk.Speicher(), rk.Kosten(einspeiseverguetung_eur_kwh=-0.01))

@@ -2,7 +2,9 @@
 PV-Anlage mit Batteriespeicher – Simulation & Dimensionierung
 Technikerschule, Lernfeld LF10 (Python, Pandas, Streamlit)
 
-Version 0.2
+Version 0.3
+  - Standort per Postleitzahl, eigene Preise (Gesamtpreis PV, Speicher, Sonstiges)
+    und eigene Einspeisevergütung
   - Sidebar mit allen Anlagen-, Speicher- und Kostenparametern
   - Lastprofil per CSV-Upload oder Last-Generator (Grundlast, Spitzen, E-Auto)
   - Simulation mit dem Rechenkern (../rechenkern/rechenkern.py):
@@ -53,8 +55,8 @@ def last_generieren(grundlast, spitze, km, ladeleistung, ladebeginn):
 
 
 @st.cache_data
-def simulieren(last, anlage, speicher, kosten):
-    return rk.simulation(last, anlage=anlage, speicher=speicher, kosten=kosten)
+def simulieren(last, anlage, speicher, kosten, standort):
+    return rk.simulation(last, anlage=anlage, speicher=speicher, kosten=kosten, standort=standort)
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +64,19 @@ def simulieren(last, anlage, speicher, kosten):
 # ---------------------------------------------------------------------------
 sb = st.sidebar
 sb.title("⚙️ Parameter")
+
+sb.header("Standort")
+plz = sb.text_input("Postleitzahl", "34117", max_chars=5,
+                    help="Aus der PLZ werden Breiten- und Längengrad und die Sonneneinstrahlung abgeleitet.")
+plz_fehler = None
+try:
+    standort = rk.standort_aus_plz(plz)
+    sb.caption(f"📍 {standort.name} · {zahl(standort.breitengrad, 1)}° N, {zahl(standort.laengengrad, 1)}° O · "
+               f"Globalstrahlung ca. {zahl(sum(standort.globalstrahlung_monat))} kWh/m² im Jahr")
+except rk.EingabeFehler as e:
+    plz_fehler = str(e)
+    standort = STD_ORT
+    sb.error(plz_fehler, icon="🚫")
 
 sb.header("PV-Anlage")
 pv_kwp = sb.number_input("PV-Leistung (kWp)", 0.5, 100.0, float(STD_ANLAGE.leistung_kwp), 0.5)
@@ -80,17 +95,41 @@ wirkungsgrad = sb.slider("Speicherwirkungsgrad (%)", 50, 100,
                          int(STD_SPEICHER.wirkungsgrad_prozent), 1,
                          help="Rundlauf-Wirkungsgrad (Laden + Entladen)")
 
-sb.header("Strompreis")
+sb.header("Preise")
 strompreis_ct = sb.number_input("Strompreis (ct/kWh)", 1.0, 100.0,
                                 float(STD_KOSTEN.strompreis_eur_kwh * 100), 0.5)
+einspeisung_ct = sb.number_input("Einspeisevergütung (ct/kWh)", 0.0, 50.0,
+                                 float(STD_KOSTEN.einspeiseverguetung_eur_kwh * 100), 0.01,
+                                 help="Steht im Bescheid des Netzbetreibers. 7,70 ct/kWh = EEG-Satz für "
+                                      "Teileinspeisung bis 10 kWp, Inbetriebnahme ab 1.8.2026")
+preisart = sb.radio("Anschaffungspreis eingeben als", ["Gesamtpreis laut Angebot (€)", "Richtwert pro kWp / kWh"],
+                    help="Gesamtpreis: Beträge aus dem eigenen Angebot. Richtwert: Preis wird aus der Größe berechnet.")
+richt_pv = pv_kwp * STD_KOSTEN.invest_pv_eur_pro_kwp
+richt_sp = speicher_kwh * STD_KOSTEN.invest_speicher_eur_pro_kwh
+if preisart.startswith("Gesamtpreis"):
+    preis_pv = sb.number_input("Preis PV-Anlage (€)", 0, 1_000_000,
+                               int(STD_ANLAGE.leistung_kwp * STD_KOSTEN.invest_pv_eur_pro_kwp), 100,
+                               help=f"Module, Wechselrichter, Montage. Richtwert für {zahl(pv_kwp, 1)} kWp: "
+                                    f"{zahl(richt_pv)} €")
+    preis_sp = sb.number_input("Preis Speicher (€)", 0, 500_000,
+                               int(STD_SPEICHER.kapazitaet_kwh * STD_KOSTEN.invest_speicher_eur_pro_kwh), 100,
+                               help=f"Richtwert für {zahl(speicher_kwh, 1)} kWh: {zahl(richt_sp)} €",
+                               disabled=speicher_kwh == 0)
+    if speicher_kwh == 0:
+        preis_sp = 0
+    invest_pv, invest_sp = STD_KOSTEN.invest_pv_eur_pro_kwp, STD_KOSTEN.invest_speicher_eur_pro_kwh
+    sb.caption(f"Das sind {zahl(preis_pv / pv_kwp)} €/kWp"
+               + (f" und {zahl(preis_sp / speicher_kwh)} €/kWh Speicher." if speicher_kwh > 0 else "."))
+else:
+    preis_pv = preis_sp = None
+    invest_pv = sb.number_input("Preis PV (€/kWp)", 0, 5000, int(STD_KOSTEN.invest_pv_eur_pro_kwp), 50,
+                                help="schlüsselfertig inkl. Montage, Marktmitte 2026")
+    invest_sp = sb.number_input("Preis Speicher (€/kWh)", 0, 3000,
+                                int(STD_KOSTEN.invest_speicher_eur_pro_kwh), 50, help="Marktmitte 2026")
+sonstiges = sb.number_input("Sonstige Kosten (€)", 0, 100_000, int(STD_KOSTEN.sonstige_kosten_eur), 100,
+                            help="Zum Beispiel Zählerschrank, Gerüst, Wallbox, Anmeldung")
 
-with sb.expander("Weitere Kostenannahmen (Marktwerte 2026)"):
-    einspeisung_ct = st.number_input("Einspeisevergütung (ct/kWh)", 0.0, 30.0,
-                                     float(STD_KOSTEN.einspeiseverguetung_eur_kwh * 100), 0.01)
-    invest_pv = st.number_input("Invest PV (€/kWp)", 0, 5000, int(STD_KOSTEN.invest_pv_eur_pro_kwp), 50,
-                                help="schlüsselfertig inkl. Montage")
-    invest_sp = st.number_input("Invest Speicher (€/kWh)", 0, 3000,
-                                int(STD_KOSTEN.invest_speicher_eur_pro_kwh), 50)
+with sb.expander("Weitere Kostenannahmen"):
     betrieb = st.number_input("Betriebskosten (% vom Invest pro Jahr)", 0.0, 10.0,
                               float(STD_KOSTEN.betriebskosten_prozent_pro_jahr), 0.1)
     steigerung = st.number_input("Strompreissteigerung (% pro Jahr)", -5.0, 10.0,
@@ -114,6 +153,8 @@ speicher = rk.Speicher(kapazitaet_kwh=speicher_kwh, wirkungsgrad_prozent=wirkung
 kosten = rk.Kosten(strompreis_eur_kwh=strompreis_ct / 100,
                    einspeiseverguetung_eur_kwh=einspeisung_ct / 100,
                    invest_pv_eur_pro_kwp=invest_pv, invest_speicher_eur_pro_kwh=invest_sp,
+                   preis_pv_gesamt_eur=preis_pv, preis_speicher_gesamt_eur=preis_sp,
+                   sonstige_kosten_eur=sonstiges,
                    betriebskosten_prozent_pro_jahr=betrieb, nutzungsdauer_jahre=int(dauer),
                    zinssatz_prozent=zins, strompreissteigerung_prozent=steigerung)
 
@@ -121,8 +162,11 @@ kosten = rk.Kosten(strompreis_eur_kwh=strompreis_ct / 100,
 # Hauptbereich: Lastprofil wählen
 # ---------------------------------------------------------------------------
 st.title("☀️ PV-Anlage mit Batteriespeicher")
-st.caption(f"Simulation & Dimensionierung · Standort {STD_ORT.breitengrad:.0f}° N, "
-           f"{zahl(STD_ORT.laengengrad, 1)}° O (Mitte Deutschlands) · synthetisches Wetterjahr")
+st.caption(f"Simulation & Dimensionierung · Standort {standort.name} ({zahl(standort.breitengrad, 1)}° N, "
+           f"{zahl(standort.laengengrad, 1)}° O) · synthetisches Wetterjahr")
+if plz_fehler:
+    st.warning(f"Postleitzahl ungültig, gerechnet wird mit dem Standardstandort {STD_ORT.name}. {plz_fehler}",
+               icon="⚠️")
 
 if speicher_kwh > 3 * pv_kwp:
     st.warning("Der Speicher ist sehr groß im Verhältnis zur PV-Leistung "
@@ -166,7 +210,7 @@ if last is None:
 # Simulation
 # ---------------------------------------------------------------------------
 try:
-    erg = simulieren(last, anlage, speicher, kosten)
+    erg = simulieren(last, anlage, speicher, kosten, standort)
 except rk.EingabeFehler as e:
     st.error(f"**Bitte Eingaben prüfen:** {e}", icon="🚫")
     st.stop()
@@ -201,7 +245,9 @@ k[2].metric("Netzbezug", f"{zahl(kz['netzbezug_kwh'])} kWh")
 k[3].metric("Einspeisung", f"{zahl(kz['einspeisung_kwh'])} kWh")
 
 k = st.columns(4)
-k[0].metric("Investition", f"{zahl(wi['invest_eur'])} €")
+k[0].metric("Investition", f"{zahl(wi['invest_eur'])} €",
+            help=f"PV {zahl(wi['invest_pv_eur'])} € · Speicher {zahl(wi['invest_speicher_eur'])} € · "
+                 f"Sonstiges {zahl(wi['invest_sonstiges_eur'])} €")
 k[1].metric("Ersparnis 1. Jahr", f"{zahl(wi['ersparnis_jahr1_eur'])} €")
 k[2].metric("Speicher-Vollzyklen", f"{zahl(kz['vollzyklen'])}")
 k[3].metric("Speicherverluste", f"{zahl(kz['verlust_speicher_kwh'])} kWh")

@@ -226,3 +226,33 @@ def test_angebot_wird_pro_einheit_umgerechnet():
                               rk.Kosten(preis_pv_gesamt_eur=12000, preis_speicher_gesamt_eur=3000))
     assert k.invest_pv_eur_pro_kwp == 1500 and k.invest_speicher_eur_pro_kwh == 600
     assert k.preis_pv_gesamt_eur is None and k.preis_speicher_gesamt_eur is None
+
+
+def test_e_auto_last_passt_zu_generator():
+    ohne = rk.lastprofil_generieren(2025, e_auto_km_pro_jahr=0)
+    mit = rk.lastprofil_generieren(2025, e_auto_km_pro_jahr=10000, e_auto_ladebeginn_h=18)
+    auto = rk.e_auto_last(ohne.index, 10000, 18.0, 11.0, 18)
+    assert np.allclose(mit, ohne + auto)
+    assert auto.sum() == pytest.approx(1800, rel=1e-6)
+    # Laden beginnt um 18 Uhr, mittags nichts
+    assert auto[auto.index.hour == 12].sum() == 0
+    assert rk.e_auto_last(ohne.index, 0).sum() == 0
+
+
+def test_grenznutzen_und_optimum(optitabelle):
+    g = rk.grenznutzen(optitabelle, "kwp", 4)
+    assert list(g["kwp"]) == [2, 6, 10, 14]
+    opt = rk.optimum_grenze(optitabelle, "kwp", 4)
+    # bis zum Optimum ist der Zusatzgewinn positiv, danach negativ
+    nach = g[g["kwp"] > opt]["zusatzgewinn_pro_einheit_eur"]
+    vor = g[(g["kwp"] <= opt)]["zusatzgewinn_pro_einheit_eur"].dropna()
+    assert (nach < 0).all() and (vor > 0).all()
+    # Rasterwert wird auf den nächsten vorhandenen Wert gerundet
+    assert rk.optimum_grenze(optitabelle, "kwp", 4.4) == opt
+
+
+def test_mehr_autofahren_vergroessert_optimum(last):
+    v = rk.e_auto_vergleich(last, [0, 30000], rk.Anlage(), rk.Speicher(), rk.Kosten(), rk.Standort(),
+                            [2, 6, 10, 14, 18], [0, 6, 12], ladebeginn_h=12)
+    assert v["kwp"].iloc[1] > v["kwp"].iloc[0]
+    assert v["verbrauch_kwh"].iloc[1] - v["verbrauch_kwh"].iloc[0] == pytest.approx(5400, rel=1e-3)

@@ -2,7 +2,7 @@
 PV-Anlage mit Batteriespeicher – Simulation, Beratung & Dimensionierung
 Technikerschule, Lernfeld LF10 (Python, Pandas, Streamlit)
 
-Version 0.4 – geführter Ablauf in drei Schritten
+Version 0.5 – geführter Ablauf in drei Schritten, Kosten-Nutzen-Grenzen, E-Auto-Vergleich
   1. Eingaben in Reitern: Standort & Verbrauch, Dach & Module, Speicher, Preise
   2. Vorschlag: die App rechnet viele Kombinationen aus PV-Leistung und Speichergröße
      durch, schlägt die beste nach dem gewählten Ziel vor und gibt Beratungshinweise
@@ -20,6 +20,8 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -85,6 +87,50 @@ def optimierung(last, anlage, speicher, kosten, standort, kwp_max, speicher_max)
     return rk.optimieren(last, anlage, speicher, kosten, standort, kwp_werte, sp_werte)
 
 
+@st.cache_data
+def mit_e_auto(basis, km, ladekw, ladestart):
+    return basis + rk.e_auto_last(basis.index, km, 18.0, ladekw, ladestart)
+
+
+@st.cache_data(show_spinner="Rechne die optimale Anlage für verschiedene Fahrleistungen …")
+def e_auto_vergleich(basis, anlage, speicher, kosten, standort, kwp_max, speicher_max, ziel, ladekw, ladestart):
+    # gröberes Raster als bei der Hauptoptimierung, damit es schnell bleibt
+    kwp_schritt = max(1, math.ceil(kwp_max / 10))
+    kwp_werte = list(range(kwp_schritt, int(kwp_max) + 1, kwp_schritt))
+    sp_schritt = max(1, math.ceil(speicher_max / 5))
+    sp_werte = list(range(0, int(speicher_max) + 1, sp_schritt)) if speicher_max > 0 else [0]
+    return rk.e_auto_vergleich(basis, [0, 5000, 10000, 15000, 20000, 30000], anlage, speicher, kosten,
+                               standort, kwp_werte, sp_werte, ziel, 18.0, ladekw, ladestart)
+
+
+@st.cache_data
+def grenzen_aktuell(last, anlage, speicher, kosten, standort, kwp_max, speicher_max):
+    """Kosten-Nutzen-Grenze entlang einer Achse, die andere Größe bleibt wie eingestellt."""
+    kwp_werte = sorted({*np.arange(1, kwp_max + 0.01, 1.0), anlage.leistung_kwp})
+    sp_werte = sorted({*np.arange(0, speicher_max + 0.01, 1.0), speicher.kapazitaet_kwh})
+    t_kwp = rk.optimieren(last, anlage, speicher, kosten, standort, kwp_werte, [speicher.kapazitaet_kwh])
+    t_sp = rk.optimieren(last, anlage, speicher, kosten, standort, [anlage.leistung_kwp], sp_werte)
+    return (rk.optimum_grenze(t_kwp, "kwp", speicher.kapazitaet_kwh),
+            rk.optimum_grenze(t_sp, "speicher_kwh", anlage.leistung_kwp))
+
+
+def grenz_diagramm(g, achse, titel_x, einheit, markierung):
+    """Balken: zusätzlicher Gewinn je weiterer Einheit. Grün lohnt sich, rot nicht mehr."""
+    d = g.dropna(subset=["zusatzgewinn_pro_einheit_eur"]).copy()
+    d["Bewertung"] = np.where(d["zusatzgewinn_pro_einheit_eur"] >= 0, "lohnt sich", "lohnt sich nicht mehr")
+    basis = alt.Chart(d).encode(x=alt.X(f"{achse}:Q", title=titel_x))
+    balken = basis.mark_bar(size=14).encode(
+        y=alt.Y("zusatzgewinn_pro_einheit_eur:Q", title=f"Zusatzgewinn pro {einheit} (€)"),
+        color=alt.Color("Bewertung:N", scale=alt.Scale(domain=["lohnt sich", "lohnt sich nicht mehr"],
+                                                         range=["#2e9e5b", "#d64545"]),
+                        legend=alt.Legend(title=None, orient="bottom")),
+        tooltip=[alt.Tooltip(f"{achse}:Q", title=titel_x),
+                 alt.Tooltip("zusatzgewinn_pro_einheit_eur:Q", title="Zusatzgewinn (€)", format=",.0f"),
+                 alt.Tooltip("autarkiegrad_prozent:Q", title="Autarkie (%)", format=".1f")])
+    linie = alt.Chart(pd.DataFrame({"x": [markierung]})).mark_rule(strokeDash=[6, 4], color="#888").encode(x="x:Q")
+    return (balken + linie).properties(height=260)
+
+
 # ---------------------------------------------------------------------------
 # Eingaben aus Schritt 1 einsammeln und prüfen
 # ---------------------------------------------------------------------------
@@ -97,10 +143,12 @@ def eingaben_lesen():
         if "csv_bytes" not in ss:
             raise rk.EingabeFehler("Bitte im Reiter „Standort & Verbrauch“ eine CSV-Datei hochladen "
                                    "oder den Last-Generator wählen.")
-        last, warnungen = csv_laden(ss.csv_bytes)
+        basis, warnungen = csv_laden(ss.csv_bytes)
     else:
-        last = last_generieren(ss.e_grund, ss.e_spitze, ss.e_km, ss.e_ladekw, ss.e_ladestart)
+        basis = last_generieren(ss.e_grund, ss.e_spitze, 0, ss.e_ladekw, ss.e_ladestart)
         warnungen = []
+    ss.basis_last = basis          # Verbrauch ohne E-Auto, für Vergleich und Feinanpassung
+    last = mit_e_auto(basis, ss.e_km, ss.e_ladekw, ss.e_ladestart)
 
     anlage = rk.Anlage(leistung_kwp=ss.e_ang_kwp if ss.e_preisart == "Angebot" else STD_ANLAGE.leistung_kwp,
                        azimut_grad=ss.e_azimut, neigung_grad=ss.e_neigung,
@@ -185,15 +233,22 @@ def schritt_1():
             c1, c2 = st.columns(2)
             c1.slider("Grundlast (kW)", 0.0, 2.0, step=0.05, key=std("e_grund", 0.15),
                       help="Dauerverbrauch, z. B. Kühlschrank, Router, Standby")
-            c1.slider("Spitzenlast (kW)", 0.0, 10.0, step=0.1, key=std("e_spitze", 1.5),
+            c2.slider("Spitzenlast (kW)", 0.0, 10.0, step=0.1, key=std("e_spitze", 1.5),
                       help="Höhe der Abendspitze, morgens 60 % und mittags 80 % davon")
-            c2.slider("E-Auto Fahrleistung (km/Jahr)", 0, 40000, step=1000, key=std("e_km", 0),
-                      help="0 = kein E-Auto. Verbrauch 18 kWh/100 km")
-            c2.select_slider("E-Auto Ladeleistung (kW)", [3.7, 7.4, 11.0, 22.0], key=std("e_ladekw", 11.0))
-            c2.slider("E-Auto Ladebeginn (Uhr)", 0, 23, step=1, key=std("e_ladestart", 18),
-                      help="18 Uhr = Laden nach der Arbeit, 12 Uhr = Laden mit Solarstrom")
-            last = last_generieren(ss.e_grund, ss.e_spitze, ss.e_km, ss.e_ladekw, ss.e_ladestart)
-            st.success(f"Verbrauch aus dem Last-Generator: {zahl(last.sum())} kWh im Jahr.", icon="✅")
+            last = last_generieren(ss.e_grund, ss.e_spitze, 0, 11.0, 18)
+            st.success(f"Haushaltsverbrauch aus dem Last-Generator: {zahl(last.sum())} kWh im Jahr.", icon="✅")
+
+        st.markdown("**🚗 E-Auto**" + (" (zusätzlich zur CSV)" if ss.e_quelle == "CSV-Datei" else ""))
+        c1, c2, c3 = st.columns(3)
+        c1.slider("Fahrleistung (km/Jahr)", 0, 40000, step=1000, key=std("e_km", 0),
+                  help="0 = kein E-Auto. Verbrauch 18 kWh/100 km")
+        c2.select_slider("Ladeleistung (kW)", [3.7, 7.4, 11.0, 22.0], key=std("e_ladekw", 11.0))
+        c3.slider("Ladebeginn (Uhr)", 0, 23, step=1, key=std("e_ladestart", 18),
+                  help="18 Uhr = Laden nach der Arbeit, 12 Uhr = Laden mit Solarstrom")
+        if ss.e_km > 0:
+            st.caption(f"Das E-Auto braucht rund {zahl(ss.e_km * 0.18)} kWh im Jahr. Annahme: Die CSV "
+                       "enthält noch kein E-Auto." if ss.e_quelle == "CSV-Datei" else
+                       f"Das E-Auto braucht rund {zahl(ss.e_km * 0.18)} kWh im Jahr.")
 
     with t_dach:
         c1, c2 = st.columns(2)
@@ -322,12 +377,72 @@ def schritt_2():
     c1, c2 = st.columns(2)
     with c1:
         st.line_chart(sicht.pivot(index="kwp", columns="speicher_kwh", values="kapitalwert_eur")
-                      .rename(columns=lambda s: f"{s:g} kWh Speicher"),
+                      .rename(columns=lambda s: f"{s:>3g} kWh Speicher"),
                       x_label="PV-Leistung (kWp)", y_label="Gewinn über Nutzungsdauer (€)")
     with c2:
         st.line_chart(sicht.pivot(index="kwp", columns="speicher_kwh", values="autarkiegrad_prozent")
-                      .rename(columns=lambda s: f"{s:g} kWh Speicher"),
+                      .rename(columns=lambda s: f"{s:>3g} kWh Speicher"),
                       x_label="PV-Leistung (kWp)", y_label="Autarkiegrad (%)")
+    st.subheader("📉 Wo ist das Kosten-Nutzen-Optimum überschritten?")
+    st.caption("Jeder Balken zeigt, wie viel Gewinn über die Nutzungsdauer die nächste kWp bzw. kWh noch "
+               "zusätzlich bringt. Rote Balken heißen: Sie kostet mehr, als sie einspart.")
+    g_kwp = rk.grenznutzen(tabelle, "kwp", v["speicher_kwh"])
+    g_sp = rk.grenznutzen(tabelle, "speicher_kwh", v["kwp"])
+    opt_kwp = float(g_kwp.loc[g_kwp["kapitalwert_eur"].idxmax(), "kwp"])
+    opt_sp = float(g_sp.loc[g_sp["kapitalwert_eur"].idxmax(), "speicher_kwh"])
+    c1, c2 = st.columns(2)
+    with c1:
+        st.altair_chart(grenz_diagramm(g_kwp, "kwp", "PV-Leistung (kWp)", "kWp", v["kwp"]),
+                        width="stretch")
+        st.markdown(f"Bei {zahl(v['speicher_kwh'])} kWh Speicher lohnt sich PV **bis {zahl(opt_kwp)} kWp**.")
+    with c2:
+        if len(g_sp) > 1:
+            st.altair_chart(grenz_diagramm(g_sp, "speicher_kwh", "Speicher (kWh)", "kWh", v["speicher_kwh"]),
+                            width="stretch")
+            st.markdown(f"Bei {zahl(v['kwp'])} kWp lohnt sich ein Speicher **bis {zahl(opt_sp)} kWh**.")
+    if v["kwp"] > opt_kwp or v["speicher_kwh"] > opt_sp:
+        bester = tabelle.loc[tabelle["kapitalwert_eur"].idxmax()]
+        st.info(f"Dein Vorschlag liegt über dem wirtschaftlichen Optimum ({zahl(bester['kwp'])} kWp, "
+                f"{zahl(bester['speicher_kwh'])} kWh). Die zusätzliche Unabhängigkeit "
+                f"(+{zahl(v['autarkiegrad_prozent'] - bester['autarkiegrad_prozent'], 1)} %-Punkte Autarkie) "
+                f"kostet rund {zahl(bester['kapitalwert_eur'] - v['kapitalwert_eur'])} € Gewinn.", icon="⚖️")
+    st.caption("Die gestrichelte Linie markiert den Vorschlag.")
+
+    st.subheader("🚗 Was ändert sich, wenn du mehr Auto fährst?")
+    st.caption(f"Für 0 bis 30.000 km im Jahr wird die beste Anlage neu gesucht (Ladebeginn {ss.e_ladestart} Uhr, "
+               "gröberes Raster). Zum Vergleich: dasselbe mit Laden ab 12 Uhr, also mit Solarstrom.")
+    if st.toggle("E-Auto-Vergleich anzeigen (dauert etwa 15 Sekunden)", key=std("e_auto_vergleich", False)):
+        basis = ss.basis_last
+        abends = e_auto_vergleich(basis, anlage, speicher, kosten, standort, int(ss.e_kwp_max),
+                                  int(ss.e_sp_max), ziel, ss.e_ladekw, ss.e_ladestart)
+        mittags = e_auto_vergleich(basis, anlage, speicher, kosten, standort, int(ss.e_kwp_max),
+                                   int(ss.e_sp_max), ziel, ss.e_ladekw, 12)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.line_chart(pd.DataFrame({f"Laden ab {ss.e_ladestart} Uhr": abends.set_index("km_pro_jahr")["kwp"],
+                                        "Laden ab 12 Uhr": mittags.set_index("km_pro_jahr")["kwp"]}),
+                          x_label="Fahrleistung (km/Jahr)", y_label="Beste PV-Leistung (kWp)")
+        with c2:
+            st.line_chart(pd.DataFrame({f"Laden ab {ss.e_ladestart} Uhr":
+                                        abends.set_index("km_pro_jahr")["kapitalwert_eur"],
+                                        "Laden ab 12 Uhr": mittags.set_index("km_pro_jahr")["kapitalwert_eur"]}),
+                          x_label="Fahrleistung (km/Jahr)", y_label="Gewinn über Nutzungsdauer (€)")
+        zu_klein = abends[(abends["kwp"] > v["kwp"]) | (abends["speicher_kwh"] > v["speicher_kwh"])]
+        if not zu_klein.empty:
+            km = zu_klein["km_pro_jahr"].iloc[0]
+            st.info(f"Ab etwa **{zahl(km)} km im Jahr** wäre eine größere Anlage als der Vorschlag sinnvoll "
+                    f"({zahl(zu_klein['kwp'].iloc[0])} kWp, {zahl(zu_klein['speicher_kwh'].iloc[0])} kWh).", icon="🚗")
+        bei_max = mittags["kapitalwert_eur"].iloc[-1] - abends["kapitalwert_eur"].iloc[-1]
+        if bei_max > 0:
+            st.info(f"Wer bei 30.000 km tagsüber mit Solarstrom lädt, hat rund **{zahl(bei_max)} € mehr Gewinn** "
+                    "über die Nutzungsdauer als beim Laden am Abend.", icon="☀️")
+        tabelle_auto = abends[["km_pro_jahr", "verbrauch_kwh", "kwp", "speicher_kwh",
+                               "autarkiegrad_prozent", "kapitalwert_eur", "amortisation_jahre"]].rename(columns={
+            "km_pro_jahr": "km/Jahr", "verbrauch_kwh": "Verbrauch (kWh)", "kwp": "PV (kWp)",
+            "speicher_kwh": "Speicher (kWh)", "autarkiegrad_prozent": "Autarkie (%)",
+            "kapitalwert_eur": "Gewinn (€)", "amortisation_jahre": "Amortisation (Jahre)"})
+        st.dataframe(tabelle_auto.round(1), hide_index=True)
+
     with st.expander("Alle durchgerechneten Kombinationen"):
         st.dataframe(tabelle.round(2), hide_index=True)
 
@@ -339,6 +454,7 @@ def schritt_2():
         ss.f_kwp, ss.f_speicher = float(v["kwp"]), float(v["speicher_kwh"])
         ss.f_azimut, ss.f_neigung = int(ss.e_azimut), int(ss.e_neigung)
         ss.f_strompreis = float(ss.e_strompreis)
+        ss.f_km, ss.f_ladestart = int(ss.e_km), int(ss.e_ladestart)
         gehe_zu(3)
     c2.button("Vorschlag übernehmen und anpassen ➜", type="primary", on_click=uebernehmen)
 
@@ -370,13 +486,19 @@ def schritt_3():
     sb.slider("Neigung (°)", 0, 90, step=1, key="f_neigung")
     sb.slider("Strompreis (ct/kWh)", 10.0, 70.0, step=0.5, key="f_strompreis",
               help="Was wäre, wenn der Strom teurer oder billiger wird?")
+    ss.setdefault("f_km", int(ss.e_km))
+    ss.setdefault("f_ladestart", int(ss.e_ladestart))
+    sb.slider("E-Auto Fahrleistung (km/Jahr)", 0, 40000, step=1000, key="f_km")
+    sb.slider("E-Auto Ladebeginn (Uhr)", 0, 23, step=1, key="f_ladestart",
+              help="12 Uhr = Laden mit Solarstrom")
     sb.divider()
-    sb.button("⬅ Zurück zum Vorschlag", on_click=gehe_zu, args=(2,), use_container_width=True)
-    sb.button("⬅⬅ Eingaben ändern", on_click=gehe_zu, args=(1,), use_container_width=True)
+    sb.button("⬅ Zurück zum Vorschlag", on_click=gehe_zu, args=(2,), width="stretch")
+    sb.button("⬅⬅ Eingaben ändern", on_click=gehe_zu, args=(1,), width="stretch")
 
     a = replace(anlage, leistung_kwp=ss.f_kwp, azimut_grad=ss.f_azimut, neigung_grad=ss.f_neigung)
     s = replace(speicher, kapazitaet_kwh=ss.f_speicher)
     k = replace(kosten, strompreis_eur_kwh=ss.f_strompreis / 100)
+    last = mit_e_auto(ss.basis_last, ss.f_km, ss.e_ladekw, ss.f_ladestart)
     try:
         erg = simulieren(last, a, s, k, standort)
     except rk.EingabeFehler as e:
@@ -435,6 +557,21 @@ def schritt_3():
     c[2].metric("Einspeisung", f"{zahl(kz['einspeisung_kwh'])} kWh")
     c[3].metric("Speicher-Vollzyklen", f"{zahl(kz['vollzyklen'])}",
                 help=f"Speicherverluste {zahl(kz['verlust_speicher_kwh'])} kWh im Jahr")
+
+    grenze_kwp, grenze_sp = grenzen_aktuell(last, a, s, k, standort,
+                                            float(max(ss.e_kwp_max, ss.f_kwp)), float(max(ss.e_sp_max, ss.f_speicher)))
+    if ss.f_kwp > grenze_kwp + 0.01:
+        st.warning(f"**Kosten-Nutzen-Optimum überschritten:** Bei {zahl(ss.f_speicher, 1)} kWh Speicher lohnt sich "
+                   f"PV bis {zahl(grenze_kwp, 1)} kWp. Jede weitere kWp kostet mehr, als sie einspart.", icon="📉")
+    if ss.f_speicher > grenze_sp + 0.01:
+        st.warning(f"**Kosten-Nutzen-Optimum überschritten:** Bei {zahl(ss.f_kwp, 1)} kWp lohnt sich ein Speicher "
+                   f"bis {zahl(grenze_sp, 1)} kWh. Jede weitere kWh kostet mehr, als sie einspart.", icon="📉")
+    if ss.f_kwp < grenze_kwp - 0.01 or ss.f_speicher < grenze_sp - 0.01:
+        st.info(f"**Noch unter dem Optimum:** Bis {zahl(grenze_kwp, 1)} kWp PV und {zahl(grenze_sp, 1)} kWh "
+                "Speicher bringt jede weitere Einheit mehr Ersparnis, als sie kostet.", icon="📈")
+    elif ss.f_kwp <= grenze_kwp + 0.01 and ss.f_speicher <= grenze_sp + 0.01:
+        st.success(f"Genau im Kosten-Nutzen-Optimum: {zahl(grenze_kwp, 1)} kWp und {zahl(grenze_sp, 1)} kWh.",
+                   icon="✅")
 
     diagramme(bilanz, wi, ss.f_speicher)
 

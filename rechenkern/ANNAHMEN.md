@@ -1,6 +1,6 @@
 # Rechenkern PV + Batterie: Annahmen und Aufbau
 
-Dateien: `rechenkern.py` (der Kern), `test_rechenkern.py` (29 Tests, `python -m pytest -q`), `beispiel.py` (Beispielrechnung).
+Dateien: `rechenkern.py` (der Kern), `test_rechenkern.py` (32 Tests, `python -m pytest -q`), `beispiel.py` (Beispielrechnung).
 Nur NumPy und Pandas, kein Streamlit. Die App ruft `simulation()` oder die Einzelschritte auf.
 Fehleingaben lösen `EingabeFehler` mit deutscher Meldung aus (für `st.error`), Kleinigkeiten in der CSV kommen als Warnungsliste zurück (für `st.warning`).
 
@@ -15,6 +15,9 @@ Fehleingaben lösen `EingabeFehler` mit deutscher Meldung aus (für `st.error`),
 7. **Wirtschaftlichkeit**: LCOE = (Invest + abgezinste Betriebskosten) / abgezinste PV-Erzeugung. Amortisation statisch und abgezinst, aus jährlicher Ersparnis (vermiedener Netzbezug × Strompreis + Einspeisung × Vergütung − Betriebskosten).
 
 8. **Optimierung** (`optimieren`, `vorschlag_waehlen`, `beratung`): Rastersuche über PV-Leistung (Standard 1–20 kWp) und Speichergröße (0–15 kWh). Die PV-Erzeugung wird einmal für 1 kWp gerechnet und skaliert, je Kombination läuft die volle 15-Minuten-Bilanz. Ein Jahr mit rund 300 Kombinationen dauert etwa 6 Sekunden.
+
+9. **Kosten-Nutzen-Grenze** (`grenznutzen`, `optimum_grenze`): zusätzlicher Gewinn je weiterer kWp bzw. kWh, die andere Größe bleibt fest. Wird er negativ, ist das Optimum überschritten.
+10. **E-Auto** (`e_auto_last`, `e_auto_vergleich`): Ladelast wird zum Verbrauch addiert (auch zur CSV), dann wird für 0 bis 30.000 km die beste Anlage gesucht.
 
 ## Annahmen (bitte prüfen, im Code mit `ANNAHME` markiert)
 
@@ -49,6 +52,7 @@ Fehleingaben lösen `EingabeFehler` mit deutscher Meldung aus (für `st.error`),
 | Ziel „Unabhängig“ | höchste Autarkie mit Kapitalwert ≥ 0 | |
 | Kein Ziel „schnellste Amortisation“ | führt immer zur kleinsten Anlage, daher nicht angeboten | |
 | Beratung | Regeln: Nutzen des Speichers, Faustregel 1 kWh Speicher je 1.000 kWh Verbrauch, Obergrenze erreicht, Eigenverbrauch < 30 % | |
+| E-Auto zur CSV | Die CSV enthält noch kein E-Auto, die Ladelast wird addiert. Keine Ladeverluste, kein Überschussladen | 18 kWh/100 km |
 | Last-Generator | Spitzen 7, 12, 19 Uhr (60/80/100 %), Winter +15 %, E-Auto lädt täglich ab Ladebeginn mit voller Leistung | Grundlast 0,15 kW, Spitze 1,5 kW, 18 kWh/100 km, 11 kW ab 18 Uhr |
 
 ## Ergebnis mit der Beispiel-CSV (4.000 kWh, 10 kWp Süd 30°)

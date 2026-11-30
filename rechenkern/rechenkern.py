@@ -460,14 +460,27 @@ def lastprofil_generieren(jahr: int = 2025,
     saison = 1 + 0.15 * np.cos(2 * np.pi * (tag - 15) / 365)
     p_kw = (grundlast_kw + spitzenlast_kw * spitzen) * saison
 
-    if e_auto_km_pro_jahr > 0 and e_auto_ladeleistung_kw > 0:
-        tagesbedarf = e_auto_km_pro_jahr / 365 * e_auto_verbrauch_kwh_100km / 100
-        ladedauer_h = tagesbedarf / e_auto_ladeleistung_kw
-        seit_beginn = (h - 0.125 - e_auto_ladebeginn_h) % 24
-        anteil = np.clip((ladedauer_h - seit_beginn) / VIERTELSTUNDE_H, 0, 1)
-        p_kw = p_kw + e_auto_ladeleistung_kw * anteil
+    basis = pd.Series(p_kw * VIERTELSTUNDE_H, index=zeit, name="last_kwh")
+    return basis + e_auto_last(zeit, e_auto_km_pro_jahr, e_auto_verbrauch_kwh_100km,
+                               e_auto_ladeleistung_kw, e_auto_ladebeginn_h)
 
-    return pd.Series(p_kw * VIERTELSTUNDE_H, index=zeit, name="last_kwh")
+
+def e_auto_last(zeit: pd.DatetimeIndex, km_pro_jahr: float, verbrauch_kwh_100km: float = 18.0,
+                ladeleistung_kw: float = 11.0, ladebeginn_h: float = 18.0) -> pd.Series:
+    """Ladeenergie des E-Autos je 15 Minuten (kWh) für beliebige Zeitstempel.
+    Kann auch zu einer CSV-Last addiert werden.
+
+    ANNAHME: Das Auto lädt jeden Tag ab `ladebeginn_h` mit voller Ladeleistung, bis die
+    Tagesmenge (km/365 * Verbrauch) geladen ist. Keine Ladeverluste, kein PV-Überschussladen.
+    """
+    if km_pro_jahr <= 0 or ladeleistung_kw <= 0:
+        return pd.Series(0.0, index=zeit, name="last_kwh")
+    h = zeit.hour.to_numpy() + zeit.minute.to_numpy() / 60
+    tagesbedarf = km_pro_jahr / 365 * verbrauch_kwh_100km / 100
+    ladedauer_h = tagesbedarf / ladeleistung_kw
+    seit_beginn = (h - ladebeginn_h) % 24
+    anteil = np.clip((ladedauer_h - seit_beginn) / VIERTELSTUNDE_H, 0, 1)
+    return pd.Series(ladeleistung_kw * anteil * VIERTELSTUNDE_H, index=zeit, name="last_kwh")
 
 
 # ---------------------------------------------------------------------------
@@ -833,3 +846,49 @@ def beratung(tabelle: pd.DataFrame, vorschlag: pd.Series, last_kwh_jahr: float) 
         hinweise.append(f"Die Anlage hat sich nach etwa {vorschlag['amortisation_jahre']:.0f} Jahren bezahlt "
                         "gemacht. Danach ist die Ersparnis Gewinn.")
     return hinweise
+
+
+def grenznutzen(tabelle: pd.DataFrame, achse: str = "kwp", fest: float | None = None) -> pd.DataFrame:
+    """Zusätzlicher Gewinn je zusätzlicher kWp (achse="kwp") bzw. kWh Speicher
+    (achse="speicher_kwh"), während die andere Größe auf `fest` bleibt.
+
+    Ist der Wert negativ, kostet die nächste kWp/kWh mehr, als sie über die Nutzungsdauer
+    einspart: Das Kosten-Nutzen-Optimum ist überschritten.
+    """
+    andere = "speicher_kwh" if achse == "kwp" else "kwp"
+    if fest is None:
+        fest = tabelle.loc[tabelle["kapitalwert_eur"].idxmax(), andere]
+    # nächstgelegenen Rasterwert nehmen
+    werte = tabelle[andere].unique()
+    fest = werte[np.abs(werte - fest).argmin()]
+    t = tabelle[tabelle[andere] == fest].sort_values(achse)
+    schritt = t[achse].diff()
+    zusatz = t["kapitalwert_eur"].diff() / schritt
+    return pd.DataFrame({achse: t[achse].to_numpy(),
+                         "kapitalwert_eur": t["kapitalwert_eur"].to_numpy(),
+                         "zusatzgewinn_pro_einheit_eur": zusatz.to_numpy(),
+                         "autarkiegrad_prozent": t["autarkiegrad_prozent"].to_numpy()})
+
+
+def optimum_grenze(tabelle: pd.DataFrame, achse: str, fest: float) -> float:
+    """Größe auf `achse`, ab der sich jede weitere Einheit nicht mehr lohnt
+    (Maximum des Kapitalwerts bei fester anderer Größe)."""
+    g = grenznutzen(tabelle, achse, fest)
+    return float(g.loc[g["kapitalwert_eur"].idxmax(), achse])
+
+
+def e_auto_vergleich(last_ohne_auto: pd.Series, km_werte, anlage: Anlage, speicher: Speicher,
+                     kosten: Kosten, standort: Standort, kwp_werte, speicher_werte,
+                     ziel: str = "kapitalwert", verbrauch_kwh_100km: float = 18.0,
+                     ladeleistung_kw: float = 11.0, ladebeginn_h: float = 18.0) -> pd.DataFrame:
+    """Optimale Anlage für verschiedene Fahrleistungen des E-Autos.
+    Für jede Fahrleistung wird die Optimierung neu gerechnet (gröberes Raster empfohlen)."""
+    zeilen = []
+    for km in km_werte:
+        last = last_ohne_auto + e_auto_last(last_ohne_auto.index, km, verbrauch_kwh_100km,
+                                            ladeleistung_kw, ladebeginn_h)
+        tab = optimieren(last, anlage, speicher, kosten, standort, kwp_werte, speicher_werte)
+        v = vorschlag_waehlen(tab, ziel)
+        zeilen.append({"km_pro_jahr": km, "verbrauch_kwh": float(last.sum()) * 35040 / len(last),
+                       **v.to_dict()})
+    return pd.DataFrame(zeilen)

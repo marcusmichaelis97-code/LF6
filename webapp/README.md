@@ -1,4 +1,4 @@
-# PV & Batteriespeicher – Streamlit-App (Version 0.6)
+# PV & Batteriespeicher – Streamlit-App
 
 ## Starten
 ```
@@ -15,9 +15,8 @@ Die App lädt den Rechenkern aus dem Nachbarordner `../rechenkern`. Zum Testen `
 
 ## Was die App kann
 - Standort per Postleitzahl (Koordinaten und Sonneneinstrahlung der Region)
-- Preise selbst eingeben: Strompreis, Einspeisevergütung, Gesamtpreis PV-Anlage und Speicher laut Angebot (oder Richtwert pro kWp/kWh), sonstige Kosten
-- Sidebar: PV-Leistung, Azimut, Neigung, Temperaturkoeffizient, Speicherkapazität, Speicherwirkungsgrad, Strompreis, weitere Kostenannahmen (aufklappbar), Last-Generator (Grundlast, Spitzenlast, E-Auto km/Jahr, Ladeleistung, Ladebeginn)
-- Lastprofil per CSV-Upload (Prüfung und Warnhinweise durch den Rechenkern) oder Last-Generator
+- Preise selbst eingeben: Strompreis, Einspeisevergütung, Gesamtpreis PV-Anlage und Speicher laut Angebot (wird für die Optimierung linear in €/kWp bzw. €/kWh umgerechnet) oder Richtwert pro kWp/kWh, sonstige Kosten
+- Lastprofil per CSV-Upload (Prüfung und Warnhinweise durch den Rechenkern) oder Last-Generator (Grundlast, Spitzenlast), E-Auto wahlweise dazu
 - Simulation: synthetisches Wetterjahr für den Standort der eingegebenen PLZ, stündlicher PV-Ertrag, 15-Minuten-Energiebilanz mit Batterie und Verlusten
 - Kennzahlen-Kacheln: Autarkiegrad, Eigenverbrauchsquote, Stromgestehungskosten, Amortisation, PV-Ertrag, Netzbezug, Einspeisung, Investition, Ersparnis, Vollzyklen, Speicherverluste
 - Diagramme: Tagesverlauf mit Datumsauswahl und Batterie-Ladestand, Monatsbilanz, Amortisationsverlauf, Datentabelle mit CSV-Download

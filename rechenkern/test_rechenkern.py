@@ -3,7 +3,6 @@ import io
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import pytest
 
 import rechenkern as rk
@@ -94,11 +93,10 @@ def test_wirtschaftlichkeit_amortisation(last):
     assert np.isnan(teuer["amortisation_jahre"])
 
 
-def test_lastgenerator_e_auto():
-    ohne = rk.lastprofil_generieren(2025, e_auto_km_pro_jahr=0)
-    mit = rk.lastprofil_generieren(2025, e_auto_km_pro_jahr=15000, e_auto_verbrauch_kwh_100km=18)
-    assert mit.sum() - ohne.sum() == pytest.approx(15000 * 0.18, rel=1e-6)
-    assert len(ohne) == 35040
+def test_lastgenerator():
+    last = rk.lastprofil_generieren(2025)
+    assert len(last) == 35040 and (last > 0).all()
+    assert rk.lastprofil_generieren(2025, spitzenlast_kw=3).sum() > last.sum()
 
 
 @pytest.mark.parametrize("inhalt, meldung", [
@@ -163,14 +161,14 @@ def test_alle_plz_regionen_in_deutschland():
         assert 47.2 < breite < 55.1 and 5.8 < laenge < 15.1, name
 
 
-def test_eigene_gesamtpreise(last):
+def test_eigene_preise(last):
     e = rk.simulation(last)
-    kosten = rk.Kosten(preis_pv_gesamt_eur=11000, preis_speicher_gesamt_eur=5000,
+    kosten = rk.Kosten(invest_pv_eur_pro_kwp=1100, invest_speicher_eur_pro_kwh=500,
                        sonstige_kosten_eur=1500, einspeiseverguetung_eur_kwh=0.06)
     wi = rk.wirtschaftlichkeit(e.kennzahlen, rk.Anlage(), rk.Speicher(), kosten)
-    assert wi["invest_pv_eur"] == 11000 and wi["invest_speicher_eur"] == 5000
-    assert wi["invest_sonstiges_eur"] == 1500 and wi["invest_eur"] == 17500
-    # Ohne Gesamtpreise gelten die Richtwerte, sonstige Kosten 0
+    assert wi["invest_pv_eur"] == pytest.approx(11000) and wi["invest_speicher_eur"] == pytest.approx(5000)
+    assert wi["invest_sonstiges_eur"] == 1500 and wi["invest_eur"] == pytest.approx(17500)
+    # Ohne eigene Preise gelten die Richtwerte, sonstige Kosten 0
     std = e.wirtschaft
     assert std["invest_eur"] == pytest.approx(10 * 1300 + 10 * 400)
     assert std["invest_sonstiges_eur"] == 0
@@ -181,8 +179,8 @@ def test_eigene_gesamtpreise(last):
 
 
 def test_negative_preise_werden_abgelehnt():
-    with pytest.raises(rk.EingabeFehler, match="Speichers"):
-        rk.pruefe_parameter(rk.Anlage(), rk.Speicher(), rk.Kosten(preis_speicher_gesamt_eur=-1))
+    with pytest.raises(rk.EingabeFehler, match="negativ"):
+        rk.pruefe_parameter(rk.Anlage(), rk.Speicher(), rk.Kosten(invest_speicher_eur_pro_kwh=-1))
     with pytest.raises(rk.EingabeFehler, match="Einspeisevergütung"):
         rk.pruefe_parameter(rk.Anlage(), rk.Speicher(), rk.Kosten(einspeiseverguetung_eur_kwh=-0.01))
 
@@ -240,18 +238,9 @@ def test_beratung_liefert_hinweise(optitabelle):
     assert "lohnt sich keine" in rk.beratung(teuer, teuer.iloc[0], 4000)[0]
 
 
-def test_angebot_wird_pro_einheit_umgerechnet():
-    k = rk.preise_pro_einheit(rk.Anlage(leistung_kwp=8), rk.Speicher(kapazitaet_kwh=5),
-                              rk.Kosten(preis_pv_gesamt_eur=12000, preis_speicher_gesamt_eur=3000))
-    assert k.invest_pv_eur_pro_kwp == 1500 and k.invest_speicher_eur_pro_kwh == 600
-    assert k.preis_pv_gesamt_eur is None and k.preis_speicher_gesamt_eur is None
-
-
-def test_e_auto_last_passt_zu_generator():
-    ohne = rk.lastprofil_generieren(2025, e_auto_km_pro_jahr=0)
-    mit = rk.lastprofil_generieren(2025, e_auto_km_pro_jahr=10000, e_auto_ladebeginn_h=18)
+def test_e_auto_last():
+    ohne = rk.lastprofil_generieren(2025)
     auto = rk.e_auto_last(ohne.index, 10000, 18.0, 11.0, 18)
-    assert np.allclose(mit, ohne + auto)
     assert auto.sum() == pytest.approx(1800, rel=1e-6)
     # Laden beginnt um 18 Uhr, mittags nichts
     assert auto[auto.index.hour == 12].sum() == 0
@@ -271,8 +260,9 @@ def test_grenznutzen_und_optimum(optitabelle):
 
 
 def test_mehr_autofahren_vergroessert_optimum(last):
-    v = rk.e_auto_vergleich(last, [0, 30000], rk.Anlage(), rk.Speicher(), rk.Kosten(), rk.Standort(),
-                            [2, 6, 10, 14, 18], [0, 6, 12], ladebeginn_h=12)
+    raster = rk.e_auto_raster(last, [0, 30000], rk.Anlage(), rk.Speicher(), rk.Kosten(), rk.Standort(),
+                              [2, 6, 10, 14, 18], [0, 6, 12], ladebeginn_h=12)
+    v = rk.e_auto_auswahl(raster)
     assert v["kwp"].iloc[1] > v["kwp"].iloc[0]
     assert v["verbrauch_kwh"].iloc[1] - v["verbrauch_kwh"].iloc[0] == pytest.approx(5400, rel=1e-3)
 

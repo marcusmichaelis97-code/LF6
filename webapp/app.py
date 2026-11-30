@@ -2,7 +2,7 @@
 PV-Anlage mit Batteriespeicher – Simulation, Beratung & Dimensionierung
 Technikerschule, Lernfeld LF10 (Python, Pandas, Streamlit)
 
-Version 0.5 – geführter Ablauf in drei Schritten, Kosten-Nutzen-Grenzen, E-Auto-Vergleich
+Geführter Ablauf in drei Schritten:
   1. Eingaben in Reitern: Standort & Verbrauch, Dach & Module, Speicher, Preise
   2. Vorschlag: die App rechnet viele Kombinationen aus PV-Leistung und Speichergröße
      durch, schlägt die beste nach dem gewählten Ziel vor und gibt Beratungshinweise
@@ -67,8 +67,8 @@ def csv_laden(datei_bytes: bytes):
 
 
 @st.cache_data(max_entries=10)
-def last_generieren(grundlast, spitze, km, ladeleistung, ladebeginn):
-    return rk.lastprofil_generieren(2025, grundlast, spitze, km, 18.0, ladeleistung, ladebeginn)
+def last_generieren(grundlast, spitze):
+    return rk.lastprofil_generieren(2025, grundlast, spitze)
 
 
 @st.cache_data(max_entries=20)
@@ -263,7 +263,7 @@ def eingaben_lesen():
                                    "oder den Last-Generator wählen.")
         basis, warnungen = csv_laden(ss.csv_bytes)
     else:
-        basis = last_generieren(ss.e_grund, ss.e_spitze, 0, ss.e_ladekw, ss.e_ladestart)
+        basis = last_generieren(ss.e_grund, ss.e_spitze)
         warnungen = []
     ss.basis_last = basis          # Verbrauch ohne E-Auto, für Vergleich und Feinanpassung
     last = mit_e_auto(basis, ss.e_km, ss.e_ladekw, ss.e_ladestart)
@@ -273,22 +273,23 @@ def eingaben_lesen():
                        temp_koeff_prozent_pro_k=ss.e_tk)
     speicher = rk.Speicher(kapazitaet_kwh=ss.e_ang_kwh if ss.e_preisart == "Angebot" else 0.0,
                            wirkungsgrad_prozent=ss.e_wirkungsgrad)
+    if ss.e_preisart == "Angebot":
+        # ANNAHME: Der Preis wächst linear mit der Größe (13.000 € für 10 kWp = 1.300 €/kWp,
+        # auch für 6 oder 14 kWp). So kann die Optimierung mit dem Angebot rechnen.
+        if ss.e_ang_kwp <= 0 or ss.e_ang_pv_preis <= 0:
+            raise rk.EingabeFehler("Bitte im Reiter „Preise“ Leistung und Preis aus dem PV-Angebot eingeben.")
+        preis_kwp = ss.e_ang_pv_preis / ss.e_ang_kwp
+        preis_kwh = ss.e_ang_sp_preis / ss.e_ang_kwh if ss.e_ang_kwh > 0 else STD_KOSTEN.invest_speicher_eur_pro_kwh
+    else:
+        preis_kwp, preis_kwh = ss.e_preis_kwp, ss.e_preis_kwh
     kosten = rk.Kosten(strompreis_eur_kwh=ss.e_strompreis / 100,
+                       invest_pv_eur_pro_kwp=preis_kwp, invest_speicher_eur_pro_kwh=preis_kwh,
                        einspeiseverguetung_eur_kwh=ss.e_einspeisung / 100,
                        sonstige_kosten_eur=ss.e_sonstiges,
                        betriebskosten_prozent_pro_jahr=ss.e_betrieb,
                        strompreissteigerung_prozent=ss.e_steigerung,
                        nutzungsdauer_jahre=int(ss.e_dauer), zinssatz_prozent=ss.e_zins)
-    if ss.e_preisart == "Angebot":
-        if ss.e_ang_kwp <= 0 or ss.e_ang_pv_preis <= 0:
-            raise rk.EingabeFehler("Bitte im Reiter „Preise“ Leistung und Preis aus dem PV-Angebot eingeben.")
-        kosten = replace(kosten, preis_pv_gesamt_eur=ss.e_ang_pv_preis,
-                         preis_speicher_gesamt_eur=ss.e_ang_sp_preis if ss.e_ang_kwh > 0 else None)
-    else:
-        kosten = replace(kosten, invest_pv_eur_pro_kwp=ss.e_preis_kwp, invest_speicher_eur_pro_kwh=ss.e_preis_kwh)
     rk.pruefe_parameter(anlage, speicher, kosten)
-    # Für Optimierung und Feinanpassung: Preise pro kWp / kWh (Angebot wird linear umgerechnet)
-    kosten = rk.preise_pro_einheit(anlage, speicher, kosten)
     return standort, last, warnungen, anlage, speicher, kosten
 
 
@@ -353,7 +354,7 @@ def schritt_1():
                       help="Dauerverbrauch, z. B. Kühlschrank, Router, Standby")
             c2.slider("Spitzenlast (kW)", 0.0, 10.0, step=0.1, key=std("e_spitze", 1.5),
                       help="Höhe der Abendspitze, morgens 60 % und mittags 80 % davon")
-            last = last_generieren(ss.e_grund, ss.e_spitze, 0, 11.0, 18)
+            last = last_generieren(ss.e_grund, ss.e_spitze)
             st.success(f"Haushaltsverbrauch aus dem Last-Generator: {zahl(last.sum())} kWh im Jahr.", icon="✅")
 
         st.markdown("**🚗 E-Auto**" + (" (zusätzlich zur CSV)" if ss.e_quelle == "CSV-Datei" else ""))
@@ -644,8 +645,6 @@ def schritt_3():
                f"({ausrichtung_text(f_anteil)})")
     sb.slider("Strompreis (ct/kWh)", 10.0, 70.0, step=0.5, key="f_strompreis",
               help="Was wäre, wenn der Strom teurer oder billiger wird?")
-    ss.setdefault("f_km", int(ss.e_km))
-    ss.setdefault("f_ladestart", int(ss.e_ladestart))
     sb.slider("E-Auto Fahrleistung (km/Jahr)", 0, 40000, step=1000, key="f_km")
     sb.slider("E-Auto Ladebeginn (Uhr)", 0, 23, step=1, key="f_ladestart",
               help="12 Uhr = Laden mit Solarstrom")

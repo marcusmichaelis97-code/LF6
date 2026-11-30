@@ -1,6 +1,6 @@
 # Rechenkern PV + Batterie: Annahmen und Aufbau
 
-Dateien: `rechenkern.py` (der Kern), `test_rechenkern.py` (17 Tests, `python -m pytest -q`), `beispiel.py` (Beispielrechnung).
+Dateien: `rechenkern.py` (der Kern), `test_rechenkern.py` (25 Tests, `python -m pytest -q`), `beispiel.py` (Beispielrechnung).
 Nur NumPy und Pandas, kein Streamlit. Die App ruft `simulation()` oder die Einzelschritte auf.
 Fehleingaben lösen `EingabeFehler` mit deutscher Meldung aus (für `st.error`), Kleinigkeiten in der CSV kommen als Warnungsliste zurück (für `st.warning`).
 
@@ -19,6 +19,8 @@ Fehleingaben lösen `EingabeFehler` mit deutscher Meldung aus (für `st.error`),
 | Thema | Annahme | Standardwert |
 |---|---|---|
 | Wetterdaten | Keine Messdaten, synthetisches Wetterjahr | Standort 51° N, 9,5° O (Mitte Deutschlands) |
+| Standort per PLZ | `standort_aus_plz()`: erste zwei Ziffern (Leitregion) → Koordinaten der größten Stadt der Region | z. B. 34117 → Raum Kassel |
+| Strahlung je Standort | Monatswerte von Kassel, −3 % je Breitengrad nach Norden, +0,5 % je Längengrad nach Osten | Kiel ≈ 935, Berlin ≈ 1.010, München ≈ 1.135 kWh/m² |
 | Globalstrahlung | Monatssummen grob nach DWD | 1.035 kWh/m² im Jahr |
 | Temperatur | Monatsmittel plus Tagesgang | ±5 K, Maximum 15 Uhr |
 | Zeit | MEZ ohne Sommerzeit, Zeitstempel = Intervallbeginn | wie CSV-Format |
@@ -35,6 +37,7 @@ Fehleingaben lösen `EingabeFehler` mit deutscher Meldung aus (für `st.error`),
 | Strompreis | Ø Haushalt 2026 laut BDEW-Strompreisanalyse Aug. 2026 | 0,37 €/kWh, +2 % pro Jahr |
 | Einspeisevergütung | EEG Teileinspeisung bis 10 kWp, Inbetriebnahme ab 1.8.2026 (Bundesnetzagentur), konstant 20 Jahre | 7,70 ct/kWh |
 | Investition | Marktmitte 2026: PV 1.000–1.600 €/kWp, Speicher 300–500 €/kWh (brutto, installiert) | 1.300 €/kWp, 400 €/kWh |
+| Eigene Preise | `Kosten.preis_pv_gesamt_eur`, `preis_speicher_gesamt_eur` ersetzen die Richtwerte, `sonstige_kosten_eur` kommt dazu (zählt zur Investition und zu den Betriebskosten) | nicht gesetzt, 0 € |
 | Betriebskosten | vom Invest | 1,5 % pro Jahr |
 | Nutzungsdauer, Zins | kein Batterietausch | 20 Jahre, 3 % |
 | Degradation | | 0,5 % pro Jahr |

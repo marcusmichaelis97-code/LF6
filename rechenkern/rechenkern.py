@@ -50,6 +50,7 @@ class EingabeFehler(ValueError):
 class Standort:
     breitengrad: float = 51.0     # ANNAHME: Mitte Deutschlands (Raum Kassel)
     laengengrad: float = 9.5
+    name: str = "Raum Kassel"
     # ANNAHME: mittlere monatliche Globalstrahlung in kWh/m² (Jan..Dez), grob nach
     # DWD-Mittelwerten für Mitteldeutschland, Summe rund 1.040 kWh/m² im Jahr.
     globalstrahlung_monat: tuple = (20, 35, 75, 115, 150, 155, 160, 135, 95, 55, 25, 15)
@@ -57,6 +58,73 @@ class Standort:
     temperatur_monat: tuple = (0.5, 1.5, 5.0, 9.0, 13.5, 16.5, 18.5, 18.0, 14.0, 9.5, 5.0, 2.0)
     tagesgang_temperatur_k: float = 5.0   # ANNAHME: ±5 K zwischen Nacht und 15 Uhr
     albedo: float = 0.2                   # ANNAHME: Bodenreflexion (Wiese)
+
+
+# ANNAHME: Standort aus den ersten zwei Ziffern der PLZ (Leitregion). Koordinaten der
+# jeweils größten Stadt der Region, genau genug für die Sonneneinstrahlung (±50 km).
+PLZ_REGIONEN = {
+    "01": ("Dresden", 51.05, 13.74), "02": ("Bautzen/Görlitz", 51.18, 14.43),
+    "03": ("Cottbus", 51.76, 14.33), "04": ("Leipzig", 51.34, 12.37),
+    "06": ("Halle (Saale)", 51.48, 11.97), "07": ("Gera/Jena", 50.88, 12.08),
+    "08": ("Zwickau/Plauen", 50.72, 12.49), "09": ("Chemnitz", 50.83, 12.92),
+    "10": ("Berlin", 52.52, 13.40), "12": ("Berlin", 52.45, 13.45), "13": ("Berlin", 52.57, 13.35),
+    "14": ("Potsdam", 52.40, 13.06), "15": ("Frankfurt (Oder)", 52.35, 14.55),
+    "16": ("Eberswalde/Oranienburg", 52.83, 13.82), "17": ("Neubrandenburg", 53.56, 13.26),
+    "18": ("Rostock", 54.09, 12.13), "19": ("Schwerin", 53.63, 11.41),
+    "20": ("Hamburg", 53.55, 10.00), "21": ("Lüneburg/Hamburg-Harburg", 53.25, 10.41),
+    "22": ("Hamburg", 53.60, 10.05), "23": ("Lübeck", 53.87, 10.69), "24": ("Kiel", 54.32, 10.13),
+    "25": ("Westküste Schleswig-Holstein", 54.20, 9.20), "26": ("Oldenburg/Ostfriesland", 53.30, 7.80),
+    "27": ("Bremerhaven/Cuxhaven", 53.54, 8.58), "28": ("Bremen", 53.08, 8.80),
+    "29": ("Celle", 52.62, 10.08), "30": ("Hannover", 52.37, 9.73), "31": ("Hildesheim", 52.15, 9.95),
+    "32": ("Herford/Minden", 52.12, 8.67), "33": ("Bielefeld/Paderborn", 51.95, 8.60),
+    "34": ("Kassel", 51.32, 9.50), "35": ("Gießen/Marburg", 50.58, 8.68), "36": ("Fulda", 50.55, 9.68),
+    "37": ("Göttingen", 51.54, 9.93), "38": ("Braunschweig", 52.27, 10.52),
+    "39": ("Magdeburg", 52.13, 11.63), "40": ("Düsseldorf", 51.23, 6.78),
+    "41": ("Mönchengladbach", 51.19, 6.44), "42": ("Wuppertal", 51.26, 7.15),
+    "44": ("Dortmund", 51.51, 7.47), "45": ("Essen", 51.46, 7.01), "46": ("Oberhausen/Bocholt", 51.60, 6.80),
+    "47": ("Duisburg/Krefeld", 51.40, 6.65), "48": ("Münster", 51.96, 7.63), "49": ("Osnabrück", 52.28, 8.05),
+    "50": ("Köln", 50.94, 6.96), "51": ("Köln/Bergisch Gladbach", 50.99, 7.13), "52": ("Aachen", 50.78, 6.08),
+    "53": ("Bonn", 50.73, 7.10), "54": ("Trier", 49.75, 6.64), "55": ("Mainz/Bad Kreuznach", 49.90, 7.90),
+    "56": ("Koblenz", 50.36, 7.59), "57": ("Siegen", 50.87, 8.02), "58": ("Hagen", 51.36, 7.47),
+    "59": ("Hamm/Arnsberg", 51.60, 7.90), "60": ("Frankfurt am Main", 50.11, 8.68),
+    "61": ("Bad Homburg/Friedberg", 50.30, 8.70), "63": ("Offenbach/Aschaffenburg", 50.00, 9.00),
+    "64": ("Darmstadt", 49.87, 8.65), "65": ("Wiesbaden", 50.08, 8.24), "66": ("Saarbrücken", 49.24, 7.00),
+    "67": ("Ludwigshafen/Kaiserslautern", 49.45, 7.90), "68": ("Mannheim", 49.49, 8.47),
+    "69": ("Heidelberg", 49.40, 8.69), "70": ("Stuttgart", 48.78, 9.18),
+    "71": ("Ludwigsburg/Böblingen", 48.80, 9.10), "72": ("Tübingen/Reutlingen", 48.50, 9.10),
+    "73": ("Esslingen/Göppingen", 48.70, 9.65), "74": ("Heilbronn", 49.14, 9.22), "75": ("Pforzheim", 48.89, 8.70),
+    "76": ("Karlsruhe", 49.01, 8.40), "77": ("Offenburg", 48.47, 7.94),
+    "78": ("Villingen-Schwenningen/Konstanz", 47.90, 8.60), "79": ("Freiburg im Breisgau", 47.99, 7.85),
+    "80": ("München", 48.14, 11.58), "81": ("München", 48.12, 11.60), "82": ("Starnberg/Garmisch", 47.80, 11.20),
+    "83": ("Rosenheim", 47.86, 12.12), "84": ("Landshut", 48.54, 12.15), "85": ("Ingolstadt/Freising", 48.60, 11.50),
+    "86": ("Augsburg", 48.37, 10.90), "87": ("Kempten", 47.73, 10.31), "88": ("Ravensburg/Friedrichshafen", 47.78, 9.61),
+    "89": ("Ulm", 48.40, 9.99), "90": ("Nürnberg", 49.45, 11.08), "91": ("Erlangen/Ansbach", 49.50, 10.80),
+    "92": ("Amberg/Weiden", 49.50, 12.00), "93": ("Regensburg", 49.01, 12.10), "94": ("Passau", 48.57, 13.43),
+    "95": ("Bayreuth/Hof", 50.00, 11.70), "96": ("Bamberg/Coburg", 49.95, 10.90), "97": ("Würzburg", 49.79, 9.95),
+    "98": ("Suhl", 50.61, 10.69), "99": ("Erfurt", 50.98, 11.03),
+}
+
+
+def standort_aus_plz(plz) -> Standort:
+    """Standort (Koordinaten und Globalstrahlung) aus einer deutschen Postleitzahl.
+
+    ANNAHME: Die Globalstrahlung ändert sich mit dem Ort vereinfacht linear:
+    -3 % je Breitengrad nach Norden und +0,5 % je Längengrad nach Osten, bezogen auf
+    Kassel (51° N, 9,5° O). Das ergibt grob die DWD-Karte: Kiel rund 930, Berlin rund
+    1.010, Freiburg und München rund 1.120 kWh/m² im Jahr. Die Monatstemperaturen
+    bleiben gleich.
+    """
+    text = str(plz).strip()
+    if not (len(text) == 5 and text.isdigit()):
+        raise EingabeFehler("Bitte eine deutsche Postleitzahl mit genau 5 Ziffern eingeben, z. B. 34117.")
+    region = PLZ_REGIONEN.get(text[:2])
+    if region is None:
+        raise EingabeFehler(f"Die Postleitzahl {text} gibt es nicht (Bereich {text[:2]}xxx ist nicht vergeben).")
+    name, breite, laenge = region
+    basis = Standort()
+    faktor = 1 - 0.03 * (breite - basis.breitengrad) + 0.005 * (laenge - basis.laengengrad)
+    return Standort(breitengrad=breite, laengengrad=laenge, name=f"Raum {name}",
+                    globalstrahlung_monat=tuple(round(g * faktor, 1) for g in basis.globalstrahlung_monat))
 
 
 @dataclass
@@ -100,6 +168,10 @@ class Kosten:
     einspeiseverguetung_eur_kwh: float = 0.077  # ANNAHME: EEG Teileinspeisung bis 10 kWp, Inbetriebnahme ab 1.8.2026
     invest_pv_eur_pro_kwp: float = 1300.0     # ANNAHME: Marktmitte 2026 (1.000-1.600 €/kWp), schlüsselfertig
     invest_speicher_eur_pro_kwh: float = 400.0  # ANNAHME: Marktmitte 2026 (300-500 €/kWh), installiert
+    # Eigene Angebotspreise: Wenn gesetzt, ersetzen sie die Richtwerte pro kWp bzw. kWh.
+    preis_pv_gesamt_eur: float | None = None
+    preis_speicher_gesamt_eur: float | None = None
+    sonstige_kosten_eur: float = 0.0          # z. B. Zählerschrank, Gerüst, Wallbox
     betriebskosten_prozent_pro_jahr: float = 1.5  # ANNAHME: vom Invest (Versicherung, Wartung)
     nutzungsdauer_jahre: int = 20
     zinssatz_prozent: float = 3.0             # ANNAHME: Kalkulationszins für LCOE
@@ -137,6 +209,15 @@ def pruefe_parameter(anlage: Anlage, speicher: Speicher, kosten: Kosten | None =
             fehler.append("Der Strompreis muss größer als 0 sein.")
         if kosten.nutzungsdauer_jahre < 1:
             fehler.append("Die Nutzungsdauer muss mindestens 1 Jahr sein.")
+        if kosten.einspeiseverguetung_eur_kwh < 0:
+            fehler.append("Die Einspeisevergütung darf nicht negativ sein.")
+        for wert, text in ((kosten.preis_pv_gesamt_eur, "Der Preis der PV-Anlage"),
+                           (kosten.preis_speicher_gesamt_eur, "Der Preis des Speichers"),
+                           (kosten.sonstige_kosten_eur, "Die sonstigen Kosten")):
+            if wert is not None and wert < 0:
+                fehler.append(f"{text} darf nicht negativ sein.")
+        if kosten.preis_pv_gesamt_eur is not None and kosten.preis_pv_gesamt_eur == 0:
+            fehler.append("Der Preis der PV-Anlage muss größer als 0 € sein.")
     if fehler:
         raise EingabeFehler("\n".join(fehler))
 
@@ -494,9 +575,12 @@ def wirtschaftlichkeit(kz: dict, anlage: Anlage, speicher: Speicher, kosten: Kos
     ANNAHMEN: kein Batterietausch in der Nutzungsdauer, Degradation mindert PV-Erzeugung,
     Eigenverbrauch und Einspeisung im gleichen Verhältnis, Vergütung konstant (EEG 20 Jahre).
     """
-    invest_pv = anlage.leistung_kwp * kosten.invest_pv_eur_pro_kwp
-    invest_sp = speicher.kapazitaet_kwh * kosten.invest_speicher_eur_pro_kwh
-    invest = invest_pv + invest_sp
+    invest_pv = (kosten.preis_pv_gesamt_eur if kosten.preis_pv_gesamt_eur is not None
+                 else anlage.leistung_kwp * kosten.invest_pv_eur_pro_kwp)
+    invest_sp = (kosten.preis_speicher_gesamt_eur if kosten.preis_speicher_gesamt_eur is not None
+                 else speicher.kapazitaet_kwh * kosten.invest_speicher_eur_pro_kwh)
+    invest_sonst = kosten.sonstige_kosten_eur
+    invest = invest_pv + invest_sp + invest_sonst
     betrieb = invest * kosten.betriebskosten_prozent_pro_jahr / 100
 
     jahre = np.arange(1, kosten.nutzungsdauer_jahre + 1)
@@ -534,6 +618,7 @@ def wirtschaftlichkeit(kz: dict, anlage: Anlage, speicher: Speicher, kosten: Kos
         "invest_eur": invest,
         "invest_pv_eur": invest_pv,
         "invest_speicher_eur": invest_sp,
+        "invest_sonstiges_eur": invest_sonst,
         "betriebskosten_eur_jahr": betrieb,
         "lcoe_eur_kwh": lcoe,
         "lcoe_nur_pv_eur_kwh": lcoe_nur_pv,

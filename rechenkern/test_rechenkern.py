@@ -199,6 +199,25 @@ def test_optimierung_raster_und_konsistenz(last, optitabelle):
     e = rk.simulation(last, anlage=rk.Anlage(leistung_kwp=10), speicher=rk.Speicher(kapazitaet_kwh=8))
     assert z["autarkiegrad_prozent"] == pytest.approx(e.kennzahlen["autarkiegrad_prozent"], rel=1e-9)
     assert z["kapitalwert_eur"] == pytest.approx(e.wirtschaft["kapitalwert_eur"], rel=1e-9)
+    assert z["amortisation_jahre"] == pytest.approx(e.wirtschaft["amortisation_jahre"], rel=1e-9)
+    assert z["lcoe_eur_kwh"] == pytest.approx(e.wirtschaft["lcoe_eur_kwh"], rel=1e-9)
+    assert z["eigenverbrauchsquote_prozent"] == pytest.approx(e.kennzahlen["eigenverbrauchsquote_prozent"], rel=1e-9)
+
+
+def test_bewerten_paare_gleich_wie_raster(last, optitabelle):
+    b = rk.bewerten(last, rk.Anlage(), rk.Speicher(), rk.Kosten(), rk.Standort(), [2, 14, 6], [12, 0, 4])
+    for _, z in b.iterrows():
+        o = optitabelle[(optitabelle.kwp == z.kwp) & (optitabelle.speicher_kwh == z.speicher_kwh)].iloc[0]
+        assert z["kapitalwert_eur"] == pytest.approx(o["kapitalwert_eur"], rel=1e-9)
+
+
+def test_e_auto_raster_gleich_wie_einzeln(last):
+    raster = rk.e_auto_raster(last, [0, 20000], rk.Anlage(), rk.Speicher(), rk.Kosten(), rk.Standort(),
+                              [4, 8], [0, 6], ladebeginn_h=12)
+    mit_auto = last + rk.e_auto_last(last.index, 20000, 18.0, 11.0, 12)
+    einzeln = rk.optimieren(mit_auto, kwp_werte=[4, 8], speicher_werte=[0, 6])
+    teil = raster[raster.km_pro_jahr == 20000].reset_index(drop=True)
+    assert np.allclose(teil["kapitalwert_eur"], einzeln["kapitalwert_eur"], rtol=1e-9)
 
 
 def test_vorschlag_ziele(optitabelle):

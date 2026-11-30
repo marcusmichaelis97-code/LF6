@@ -311,9 +311,9 @@ def _diffusanteil_erbs(kt: np.ndarray) -> np.ndarray:
                  0.165))
 
 
-def einstrahlung_modulebene(wetter: pd.DataFrame, anlage: Anlage, standort: Standort) -> pd.Series:
-    """Rechnet die Globalstrahlung auf die geneigte Modulebene um (W/m²).
-    Aufteilung direkt/diffus nach Erbs, Umrechnung isotrop (Liu-Jordan)."""
+def _strahlungsanteile(wetter: pd.DataFrame, standort: Standort) -> dict:
+    """Sonnenstand und Aufteilung direkt/diffus nach Erbs. Hängt nicht von der
+    Modulausrichtung ab und wird deshalb nur einmal je Wetter berechnet."""
     sonne = sonnenstand(wetter.index, standort)
     cos_z = sonne["cos_zenit"].to_numpy()
     ghi = wetter["ghi_w_m2"].to_numpy()
@@ -325,16 +325,34 @@ def einstrahlung_modulebene(wetter: pd.DataFrame, anlage: Anlage, standort: Stan
     sonne_hoch_genug = cos_z > 0.087            # Zenit < 85°, sonst nur diffus
     dni = np.where(sonne_hoch_genug, (ghi - dhi) / np.maximum(cos_z, 0.087), 0)
     dhi = np.where(sonne_hoch_genug, dhi, ghi)
+    return {"cos_z": cos_z, "sin_z": np.sqrt(1 - cos_z ** 2), "azimut": sonne["azimut_rad"].to_numpy(),
+            "ghi": ghi, "dni": dni, "dhi": dhi, "albedo": standort.albedo}
 
-    beta = np.radians(anlage.neigung_grad)
-    gamma = np.radians(anlage.azimut_grad)
-    sin_z = np.sqrt(1 - cos_z ** 2)
-    cos_theta = cos_z * np.cos(beta) + sin_z * np.sin(beta) * np.cos(sonne["azimut_rad"].to_numpy() - gamma)
 
-    poa = (dni * np.maximum(cos_theta, 0)
-           + dhi * (1 + np.cos(beta)) / 2
-           + ghi * standort.albedo * (1 - np.cos(beta)) / 2)
-    return pd.Series(np.maximum(poa, 0), index=wetter.index, name="poa_w_m2")
+def _poa(anteile: dict, neigung_grad: float, azimut_grad: float) -> np.ndarray:
+    """Einstrahlung auf die Modulebene (W/m²), isotrop nach Liu-Jordan."""
+    beta, gamma = np.radians(neigung_grad), np.radians(azimut_grad)
+    cos_theta = (anteile["cos_z"] * np.cos(beta)
+                 + anteile["sin_z"] * np.sin(beta) * np.cos(anteile["azimut"] - gamma))
+    poa = (anteile["dni"] * np.maximum(cos_theta, 0)
+           + anteile["dhi"] * (1 + np.cos(beta)) / 2
+           + anteile["ghi"] * anteile["albedo"] * (1 - np.cos(beta)) / 2)
+    return np.maximum(poa, 0)
+
+
+def einstrahlung_modulebene(wetter: pd.DataFrame, anlage: Anlage, standort: Standort) -> pd.Series:
+    """Rechnet die Globalstrahlung auf die geneigte Modulebene um (W/m²).
+    Aufteilung direkt/diffus nach Erbs, Umrechnung isotrop (Liu-Jordan)."""
+    poa = _poa(_strahlungsanteile(wetter, standort), anlage.neigung_grad, anlage.azimut_grad)
+    return pd.Series(poa, index=wetter.index, name="poa_w_m2")
+
+
+def _pv_kw(poa: np.ndarray, temp_c: np.ndarray, anlage: Anlage) -> np.ndarray:
+    """PV-Leistung aus Modulebenen-Einstrahlung und Lufttemperatur (NOCT-Modell)."""
+    t_zelle = temp_c + (anlage.noct_grad - 20) / 800 * poa
+    temp_faktor = 1 + anlage.temp_koeff_prozent_pro_k / 100 * (t_zelle - 25)
+    return np.maximum(anlage.leistung_kwp * poa / 1000 * temp_faktor
+                      * (1 - anlage.systemverluste_prozent / 100), 0)
 
 
 def pv_ertrag_stuendlich(wetter: pd.DataFrame, anlage: Anlage, standort: Standort | None = None) -> pd.DataFrame:
@@ -755,28 +773,135 @@ def optimieren(last_kwh: pd.Series,
     # PV-Erzeugung ist proportional zur Leistung: einmal für 1 kWp rechnen, dann skalieren
     _, pv_1kwp, _ = _pv_fuer_last(last_kwh, replace(anlage, leistung_kwp=1.0), standort)
 
-    zeilen = []
-    gesamt = len(kwp_werte) * len(speicher_werte)
-    for i, kwp in enumerate(kwp_werte):
-        a = replace(anlage, leistung_kwp=float(kwp))
-        pv = pv_1kwp * kwp
-        for j, kap in enumerate(speicher_werte):
-            s = replace(speicher, kapazitaet_kwh=float(kap))
-            kz = kennzahlen(energiebilanz(pv, last_kwh, s), a, s)
-            wi = wirtschaftlichkeit(kz, a, s, kosten)
-            zeilen.append({
-                "kwp": float(kwp), "speicher_kwh": float(kap),
-                "autarkiegrad_prozent": kz["autarkiegrad_prozent"],
-                "eigenverbrauchsquote_prozent": kz["eigenverbrauchsquote_prozent"],
-                "invest_eur": wi["invest_eur"],
-                "lcoe_eur_kwh": wi["lcoe_eur_kwh"],
-                "ersparnis_jahr1_eur": wi["ersparnis_jahr1_eur"],
-                "amortisation_jahre": wi["amortisation_jahre"],
-                "kapitalwert_eur": wi["kapitalwert_eur"],
-            })
-            if fortschritt is not None:
-                fortschritt((i * len(speicher_werte) + j + 1) / gesamt)
-    return pd.DataFrame(zeilen)
+    # alle Kombinationen gleichzeitig: ein Zeitschritt für alle Speicher auf einmal (NumPy-Vektoren)
+    kwp = np.repeat(kwp_werte, len(speicher_werte)).astype(float)
+    kap = np.tile(speicher_werte, len(kwp_werte)).astype(float)
+    return _bewerten(pv_1kwp.to_numpy(dtype=float), last_kwh.to_numpy(dtype=float)[:, None],
+                     np.zeros(len(kwp), dtype=int), kwp, kap, speicher, kosten, fortschritt)
+
+
+def bewerten(last_kwh: pd.Series, anlage: Anlage, speicher: Speicher, kosten: Kosten, standort: Standort,
+             kwp_liste, speicher_liste) -> pd.DataFrame:
+    """Wie optimieren(), aber für frei gewählte Paare (kwp_liste[i], speicher_liste[i]) statt eines Rasters.
+    Praktisch, um nur entlang einer Achse zu rechnen (Kosten-Nutzen-Grenze)."""
+    pruefe_parameter(anlage, speicher, kosten)
+    _, pv_1kwp, _ = _pv_fuer_last(last_kwh, replace(anlage, leistung_kwp=1.0), standort)
+    kwp = np.asarray(kwp_liste, dtype=float)
+    kap = np.asarray(speicher_liste, dtype=float)
+    return _bewerten(pv_1kwp.to_numpy(dtype=float), last_kwh.to_numpy(dtype=float)[:, None],
+                     np.zeros(len(kwp), dtype=int), kwp, kap, speicher, kosten)
+
+
+def _bewerten(pv_1kwp, lasten, gruppe, kwp, kap, speicher: Speicher, kosten: Kosten, fortschritt=None) -> pd.DataFrame:
+    """Kennzahlen und Wirtschaftlichkeit für viele Kombinationen. `lasten` hat eine Spalte je
+    Lastprofil, `gruppe` sagt, welches Lastprofil zu welcher Kombination gehört."""
+    leistung = (np.full_like(kap, speicher.max_leistung_kw) if speicher.max_leistung_kw is not None
+                else 0.5 * kap)
+    s = _bilanz_summen(pv_1kwp, lasten, gruppe, kwp, kap, leistung, speicher, fortschritt)
+
+    jahresfaktor = 8760 / (len(lasten) * VIERTELSTUNDE_H)
+    pv = s["pv"] * jahresfaktor
+    last = s["last"] * jahresfaktor
+    netz = s["netzbezug"] * jahresfaktor
+    einsp = s["einspeisung"] * jahresfaktor
+    w = _wirtschaft_vektor(pv, last, netz, einsp, kwp, kap, kosten)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return pd.DataFrame({
+            "kwp": kwp, "speicher_kwh": kap,
+            "autarkiegrad_prozent": np.where(last > 0, (last - netz) / last * 100, 0.0),
+            "eigenverbrauchsquote_prozent": np.where(pv > 0, (pv - einsp) / pv * 100, 0.0),
+            "invest_eur": w["invest"],
+            "lcoe_eur_kwh": w["lcoe"],
+            "ersparnis_jahr1_eur": w["ersparnis1"],
+            "amortisation_jahre": w["amortisation"],
+            "kapitalwert_eur": w["kapitalwert"],
+        })
+
+
+def _bilanz_summen(pv_1kwp: np.ndarray, lasten: np.ndarray, gruppe: np.ndarray, kwp: np.ndarray,
+                   kap: np.ndarray, leistung_kw: np.ndarray, speicher: Speicher, fortschritt=None) -> dict:
+    """Jahressummen der Energiebilanz für viele Kombinationen gleichzeitig.
+
+    Gleiche Regeln wie energiebilanz(), aber jeder Zeitschritt rechnet alle Kombinationen
+    als Vektor. So sind 480 Kombinationen etwa so schnell wie 30 Einzelrechnungen.
+    """
+    eta_l, eta_e = speicher.eta_laden, speicher.eta_entladen
+    soc_min = kap * speicher.soc_min_prozent / 100
+    soc = np.maximum(kap * speicher.soc_start_prozent / 100, soc_min)
+    p_max = leistung_kw * VIERTELSTUNDE_H
+    platz_faktor = 1 / eta_l
+    sum_laden = np.zeros_like(kap)
+    sum_entladen = np.zeros_like(kap)
+    lad = np.empty_like(kap)
+    ent = np.empty_like(kap)
+    rest = np.empty_like(kap)
+    n = len(lasten)
+    schritt = max(1, n // 50)
+    eine_last = lasten.shape[1] == 1
+    last_einzeln = lasten[:, 0]
+    for i in range(n):
+        np.multiply(kwp, pv_1kwp[i], out=rest)
+        rest -= last_einzeln[i] if eine_last else lasten[i, gruppe]
+        # laden: min(Überschuss, Leistung, freier Platz); bei Bedarf ist rest < 0 -> 0
+        np.subtract(kap, soc, out=lad)
+        lad *= platz_faktor
+        np.minimum(lad, rest, out=lad)
+        np.minimum(lad, p_max, out=lad)
+        np.maximum(lad, 0, out=lad)
+        # entladen: min(Bedarf, Leistung, nutzbarer Inhalt); bei Überschuss ist -rest < 0 -> 0
+        np.subtract(soc, soc_min, out=ent)
+        ent *= eta_e
+        np.minimum(ent, -rest, out=ent)
+        np.minimum(ent, p_max, out=ent)
+        np.maximum(ent, 0, out=ent)
+        soc += lad * eta_l - ent / eta_e
+        sum_laden += lad
+        sum_entladen += ent
+        if fortschritt is not None and i % schritt == 0:
+            fortschritt(i / n)
+
+    # Summen ohne Speicher je PV-Leistung (Überschuss und Bedarf), dann Speicherflüsse abziehen
+    ueberschuss, bedarf = np.zeros_like(kap), np.zeros_like(kap)
+    for g in np.unique(gruppe):
+        for k in np.unique(kwp[gruppe == g]):
+            maske = (kwp == k) & (gruppe == g)
+            r = pv_1kwp * k - lasten[:, g]
+            ueberschuss[maske] = np.maximum(r, 0).sum()
+            bedarf[maske] = np.maximum(-r, 0).sum()
+    if fortschritt is not None:
+        fortschritt(1.0)
+    return {"pv": pv_1kwp.sum() * kwp, "last": lasten.sum(axis=0)[gruppe],
+            "einspeisung": ueberschuss - sum_laden, "netzbezug": bedarf - sum_entladen,
+            "laden": sum_laden, "entladen": sum_entladen}
+
+
+def _wirtschaft_vektor(pv, last, netz, einsp, kwp, kap, kosten: Kosten) -> dict:
+    """Wie wirtschaftlichkeit(), aber für viele Kombinationen auf einmal (Spalten = Kombinationen)."""
+    invest = (kwp * kosten.invest_pv_eur_pro_kwp + kap * kosten.invest_speicher_eur_pro_kwh
+              + kosten.sonstige_kosten_eur)
+    betrieb = invest * kosten.betriebskosten_prozent_pro_jahr / 100
+    jahre = np.arange(1, kosten.nutzungsdauer_jahre + 1)[:, None]
+    alterung = (1 - kosten.degradation_prozent_pro_jahr / 100) ** (jahre - 1)
+    abzins = (1 + kosten.zinssatz_prozent / 100) ** jahre
+    preis = kosten.strompreis_eur_kwh * (1 + kosten.strompreissteigerung_prozent / 100) ** (jahre - 1)
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        lcoe = np.where(pv > 0, (invest + (betrieb / abzins).sum(0)) / (pv * alterung / abzins).sum(0), np.nan)
+    ersparnis = ((last - netz) * alterung * preis + einsp * alterung * kosten.einspeiseverguetung_eur_kwh
+                 - betrieb)
+    kum = np.cumsum(ersparnis, axis=0) - invest
+    kum_abg = np.cumsum(ersparnis / abzins, axis=0) - invest
+
+    def amortisation(kum, jahreswerte):
+        k = np.argmax(kum >= 0, axis=0)
+        spalten = np.arange(kum.shape[1])
+        vorher = np.where(k > 0, kum[np.maximum(k - 1, 0), spalten], -invest)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            wert = k + (-vorher) / jahreswerte[k, spalten]
+        return np.where(kum[-1] >= 0, wert, np.nan)
+
+    return {"invest": invest, "lcoe": lcoe, "ersparnis1": ersparnis[0],
+            "amortisation": amortisation(kum, ersparnis), "kapitalwert": kum_abg[-1]}
 
 
 def vorschlag_waehlen(tabelle: pd.DataFrame, ziel: str = "kapitalwert") -> pd.Series:
@@ -887,16 +1012,41 @@ def e_auto_vergleich(last_ohne_auto: pd.Series, km_werte, anlage: Anlage, speich
                      kosten: Kosten, standort: Standort, kwp_werte, speicher_werte,
                      ziel: str = "kapitalwert", verbrauch_kwh_100km: float = 18.0,
                      ladeleistung_kw: float = 11.0, ladebeginn_h: float = 18.0) -> pd.DataFrame:
-    """Optimale Anlage für verschiedene Fahrleistungen des E-Autos.
-    Für jede Fahrleistung wird die Optimierung neu gerechnet (gröberes Raster empfohlen)."""
+    """Optimale Anlage für verschiedene Fahrleistungen des E-Autos."""
+    tab = e_auto_raster(last_ohne_auto, km_werte, anlage, speicher, kosten, standort, kwp_werte,
+                        speicher_werte, verbrauch_kwh_100km, ladeleistung_kw, ladebeginn_h)
+    return e_auto_auswahl(tab, ziel)
+
+
+def e_auto_raster(last_ohne_auto: pd.Series, km_werte, anlage: Anlage, speicher: Speicher, kosten: Kosten,
+                  standort: Standort, kwp_werte, speicher_werte, verbrauch_kwh_100km: float = 18.0,
+                  ladeleistung_kw: float = 11.0, ladebeginn_h: float = 18.0) -> pd.DataFrame:
+    """Optimierungsraster für mehrere Fahrleistungen in einem einzigen Durchlauf durch das Jahr.
+    Spalte `km_pro_jahr` trennt die Fahrleistungen. Das Ziel wählt danach e_auto_auswahl()."""
+    pruefe_parameter(anlage, speicher, kosten)
+    _, pv_1kwp, _ = _pv_fuer_last(last_ohne_auto, replace(anlage, leistung_kwp=1.0), standort)
+    lasten = np.column_stack([
+        (last_ohne_auto + e_auto_last(last_ohne_auto.index, km, verbrauch_kwh_100km,
+                                      ladeleistung_kw, ladebeginn_h)).to_numpy(dtype=float)
+        for km in km_werte])
+    kwp_werte = np.asarray(kwp_werte, dtype=float)
+    speicher_werte = np.asarray(speicher_werte, dtype=float)
+    je_km = len(kwp_werte) * len(speicher_werte)
+    gruppe = np.repeat(np.arange(len(km_werte)), je_km)
+    kwp = np.tile(np.repeat(kwp_werte, len(speicher_werte)), len(km_werte))
+    kap = np.tile(speicher_werte, len(kwp_werte) * len(km_werte))
+    tab = _bewerten(pv_1kwp.to_numpy(dtype=float), lasten, gruppe, kwp, kap, speicher, kosten)
+    tab.insert(0, "km_pro_jahr", np.asarray(km_werte, dtype=float)[gruppe])
+    tab.insert(1, "verbrauch_kwh", lasten.sum(axis=0)[gruppe] * 35040 / len(lasten))
+    return tab
+
+
+def e_auto_auswahl(raster_tabelle: pd.DataFrame, ziel: str = "kapitalwert") -> pd.DataFrame:
+    """Je Fahrleistung den Vorschlag nach `ziel` aus e_auto_raster() wählen."""
     zeilen = []
-    for km in km_werte:
-        last = last_ohne_auto + e_auto_last(last_ohne_auto.index, km, verbrauch_kwh_100km,
-                                            ladeleistung_kw, ladebeginn_h)
-        tab = optimieren(last, anlage, speicher, kosten, standort, kwp_werte, speicher_werte)
-        v = vorschlag_waehlen(tab, ziel)
-        zeilen.append({"km_pro_jahr": km, "verbrauch_kwh": float(last.sum()) * 35040 / len(last),
-                       **v.to_dict()})
+    for km, t in raster_tabelle.groupby("km_pro_jahr", sort=True):
+        v = vorschlag_waehlen(t.drop(columns=["km_pro_jahr", "verbrauch_kwh"]), ziel)
+        zeilen.append({"km_pro_jahr": km, "verbrauch_kwh": t["verbrauch_kwh"].iloc[0], **v.to_dict()})
     return pd.DataFrame(zeilen)
 
 
@@ -915,12 +1065,14 @@ def ertrag_nach_ausrichtung(standort: Standort | None = None, anlage: Anlage | N
     azimut_werte = np.arange(-180, 181, 15) if azimut_werte is None else azimut_werte
     neigung_werte = np.arange(0, 91, 10) if neigung_werte is None else neigung_werte
     wetter = wetter_synthetisch(jahr, standort)
+    anteile = _strahlungsanteile(wetter, standort)        # nur einmal, gilt für alle Ausrichtungen
+    temp = wetter["temp_c"].to_numpy()
+    a1 = replace(anlage, leistung_kwp=1.0)
     zeilen = []
     for az in azimut_werte:
         for ng in neigung_werte:
-            a = replace(anlage, leistung_kwp=1.0, azimut_grad=float(az), neigung_grad=float(ng))
             zeilen.append({"azimut_grad": float(az), "neigung_grad": float(ng),
-                           "spez_ertrag_kwh_kwp": pv_ertrag_stuendlich(wetter, a, standort)["pv_kwh"].sum()})
+                           "spez_ertrag_kwh_kwp": float(_pv_kw(_poa(anteile, ng, az), temp, a1).sum())})
     t = pd.DataFrame(zeilen)
     t["anteil_prozent"] = t["spez_ertrag_kwh_kwp"] / t["spez_ertrag_kwh_kwp"].max() * 100
     return t

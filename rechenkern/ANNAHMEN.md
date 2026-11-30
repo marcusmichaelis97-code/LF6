@@ -14,7 +14,7 @@ Fehleingaben lösen `EingabeFehler` mit deutscher Meldung aus (für `st.error`),
 6. **Kennzahlen**: Autarkiegrad = (Last − Netzbezug) / Last. Eigenverbrauchsquote = (PV − Einspeisung) / PV.
 7. **Wirtschaftlichkeit**: LCOE = (Invest + abgezinste Betriebskosten) / abgezinste PV-Erzeugung. Amortisation statisch und abgezinst, aus jährlicher Ersparnis (vermiedener Netzbezug × Strompreis + Einspeisung × Vergütung − Betriebskosten).
 
-8. **Optimierung** (`optimieren`, `vorschlag_waehlen`, `beratung`): Rastersuche über PV-Leistung (Standard 1–20 kWp) und Speichergröße (0–15 kWh). Die PV-Erzeugung wird einmal für 1 kWp gerechnet und skaliert, je Kombination läuft die volle 15-Minuten-Bilanz. Ein Jahr mit rund 300 Kombinationen dauert etwa 6 Sekunden.
+8. **Optimierung** (`optimieren`, `vorschlag_waehlen`, `beratung`): Rastersuche über PV-Leistung (Standard 1–20 kWp) und Speichergröße (0–15 kWh). Die PV-Erzeugung wird einmal für 1 kWp gerechnet und skaliert. Die 15-Minuten-Bilanz läuft für alle Kombinationen gleichzeitig: Jeder Zeitschritt rechnet alle Speicher als NumPy-Vektor. 480 Kombinationen dauern so etwa 0,5 Sekunden statt 6 Sekunden, mit identischen Ergebnissen (Test gegen die Einzelrechnung).
 
 9. **Kosten-Nutzen-Grenze** (`grenznutzen`, `optimum_grenze`): zusätzlicher Gewinn je weiterer kWp bzw. kWh, die andere Größe bleibt fest. Wird er negativ, ist das Optimum überschritten.
 10. **E-Auto** (`e_auto_last`, `e_auto_vergleich`): Ladelast wird zum Verbrauch addiert (auch zur CSV), dann wird für 0 bis 30.000 km die beste Anlage gesucht.

@@ -61,60 +61,67 @@ def gehe_zu(schritt):
 # ---------------------------------------------------------------------------
 # Gecachte Rechenschritte (Streamlit rechnet nur neu, wenn sich Eingaben ändern)
 # ---------------------------------------------------------------------------
-@st.cache_data
+@st.cache_data(max_entries=3)
 def csv_laden(datei_bytes: bytes):
     return rk.lastprofil_aus_csv(io.BytesIO(datei_bytes))
 
 
-@st.cache_data
+@st.cache_data(max_entries=10)
 def last_generieren(grundlast, spitze, km, ladeleistung, ladebeginn):
     return rk.lastprofil_generieren(2025, grundlast, spitze, km, 18.0, ladeleistung, ladebeginn)
 
 
-@st.cache_data
+@st.cache_data(max_entries=20)
 def simulieren(last, anlage, speicher, kosten, standort):
     return rk.simulation(last, anlage=anlage, speicher=speicher, kosten=kosten, standort=standort)
 
 
-@st.cache_data(show_spinner="Rechne alle Kombinationen aus PV-Leistung und Speichergröße durch …")
-def optimierung(last, anlage, speicher, kosten, standort, kwp_max, speicher_max):
+def raster(kwp_max, speicher_max):
+    """Suchraster für die Optimierung: bis 30 Schritte PV, bis 16 Schritte Speicher."""
     kwp_schritt = max(1, math.ceil(kwp_max / 30))
-    sp_schritt = max(1, math.ceil(speicher_max / 15))
     kwp_werte = list(range(kwp_schritt, int(kwp_max) + 1, kwp_schritt))
     if kwp_werte[-1] != kwp_max:
         kwp_werte.append(kwp_max)
+    sp_schritt = max(1, math.ceil(speicher_max / 15))
     sp_werte = list(range(0, int(speicher_max) + 1, sp_schritt)) if speicher_max > 0 else [0]
-    return rk.optimieren(last, anlage, speicher, kosten, standort, kwp_werte, sp_werte)
+    return kwp_werte, sp_werte
 
 
-@st.cache_data
+# max_entries begrenzt den Arbeitsspeicher: jede Bilanz ist rund 3 MB groß
+@st.cache_data(show_spinner="Rechne alle Kombinationen aus PV-Leistung und Speichergröße durch …", max_entries=5)
+def optimierung(last, anlage, speicher, kosten, standort, kwp_max, speicher_max):
+    return rk.optimieren(last, anlage, speicher, kosten, standort, *raster(kwp_max, speicher_max))
+
+
+@st.cache_data(max_entries=10)
 def mit_e_auto(basis, km, ladekw, ladestart):
     return basis + rk.e_auto_last(basis.index, km, 18.0, ladekw, ladestart)
 
 
-@st.cache_data(show_spinner="Rechne die optimale Anlage für verschiedene Fahrleistungen …")
-def e_auto_vergleich(basis, anlage, speicher, kosten, standort, kwp_max, speicher_max, ziel, ladekw, ladestart):
-    # gröberes Raster als bei der Hauptoptimierung, damit es schnell bleibt
-    kwp_schritt = max(1, math.ceil(kwp_max / 10))
-    kwp_werte = list(range(kwp_schritt, int(kwp_max) + 1, kwp_schritt))
-    sp_schritt = max(1, math.ceil(speicher_max / 5))
-    sp_werte = list(range(0, int(speicher_max) + 1, sp_schritt)) if speicher_max > 0 else [0]
-    return rk.e_auto_vergleich(basis, [0, 5000, 10000, 15000, 20000, 30000], anlage, speicher, kosten,
-                               standort, kwp_werte, sp_werte, ziel, 18.0, ladekw, ladestart)
+@st.cache_data(show_spinner="Rechne die optimale Anlage für verschiedene Fahrleistungen …", max_entries=5)
+def e_auto_raster(basis, anlage, speicher, kosten, standort, kwp_max, speicher_max, ladekw, ladestart):
+    # dasselbe Raster wie der Vorschlag, damit die Ergebnisse direkt vergleichbar sind.
+    # Ohne Ziel gecacht: ein Wechsel des Ziels wählt nur neu aus und rechnet nicht neu.
+    return rk.e_auto_raster(basis, [0, 5000, 10000, 15000, 20000, 30000], anlage, speicher, kosten,
+                            standort, *raster(kwp_max, speicher_max), 18.0, ladekw, ladestart)
 
 
-@st.cache_data
+@st.cache_data(max_entries=50)
 def grenzen_aktuell(last, anlage, speicher, kosten, standort, kwp_max, speicher_max):
     """Kosten-Nutzen-Grenze entlang einer Achse, die andere Größe bleibt wie eingestellt."""
     kwp_werte = sorted({*np.arange(1, kwp_max + 0.01, 1.0), anlage.leistung_kwp})
     sp_werte = sorted({*np.arange(0, speicher_max + 0.01, 1.0), speicher.kapazitaet_kwh})
-    t_kwp = rk.optimieren(last, anlage, speicher, kosten, standort, kwp_werte, [speicher.kapazitaet_kwh])
-    t_sp = rk.optimieren(last, anlage, speicher, kosten, standort, [anlage.leistung_kwp], sp_werte)
+    # beide Achsen in einem Durchlauf durch das Jahr
+    tab = rk.bewerten(last, anlage, speicher, kosten, standort,
+                      kwp_werte + [anlage.leistung_kwp] * len(sp_werte),
+                      [speicher.kapazitaet_kwh] * len(kwp_werte) + sp_werte)
+    t_kwp = tab.iloc[:len(kwp_werte)]
+    t_sp = tab.iloc[len(kwp_werte):]
     return (rk.optimum_grenze(t_kwp, "kwp", speicher.kapazitaet_kwh),
             rk.optimum_grenze(t_sp, "speicher_kwh", anlage.leistung_kwp))
 
 
-@st.cache_data(show_spinner="Berechne den Ertrag für alle Ausrichtungen …")
+@st.cache_data(show_spinner=False, max_entries=10)
 def ertragskarte(standort, temp_koeff):
     return rk.ertrag_nach_ausrichtung(standort, rk.Anlage(temp_koeff_prozent_pro_k=temp_koeff))
 
@@ -557,13 +564,13 @@ def schritt_2():
 
     st.subheader("🚗 Was ändert sich, wenn du mehr Auto fährst?")
     st.caption(f"Für 0 bis 30.000 km im Jahr wird die beste Anlage neu gesucht (Ladebeginn {ss.e_ladestart} Uhr, "
-               "gröberes Raster). Zum Vergleich: dasselbe mit Laden ab 12 Uhr, also mit Solarstrom.")
-    if st.toggle("E-Auto-Vergleich anzeigen (dauert etwa 15 Sekunden)", key=std("e_auto_vergleich", False)):
+               "gleiches Raster wie der Vorschlag). Zum Vergleich: dasselbe mit Laden ab 12 Uhr, also mit Solarstrom.")
+    if st.toggle("E-Auto-Vergleich anzeigen (dauert wenige Sekunden)", key=std("e_auto_vergleich", False)):
         basis = ss.basis_last
-        abends = e_auto_vergleich(basis, anlage, speicher, kosten, standort, int(ss.e_kwp_max),
-                                  int(ss.e_sp_max), ziel, ss.e_ladekw, ss.e_ladestart)
-        mittags = e_auto_vergleich(basis, anlage, speicher, kosten, standort, int(ss.e_kwp_max),
-                                   int(ss.e_sp_max), ziel, ss.e_ladekw, 12)
+        abends = rk.e_auto_auswahl(e_auto_raster(basis, anlage, speicher, kosten, standort, int(ss.e_kwp_max),
+                                                 int(ss.e_sp_max), ss.e_ladekw, ss.e_ladestart), ziel)
+        mittags = rk.e_auto_auswahl(e_auto_raster(basis, anlage, speicher, kosten, standort, int(ss.e_kwp_max),
+                                                  int(ss.e_sp_max), ss.e_ladekw, 12), ziel)
         c1, c2 = st.columns(2)
         with c1:
             st.altair_chart(linien(pd.DataFrame({f"Laden ab {ss.e_ladestart} Uhr": abends.set_index("km_pro_jahr")["kwp"],
@@ -787,9 +794,12 @@ def diagramme(bilanz, wi, speicher_kwh):
     with tab_daten:
         st.dataframe(bilanz.head(500))
         st.write(bilanz.describe())
+        # Die CSV wird erst beim Klick erzeugt (Funktion statt fertiger Daten). Vorher kostete das
+        # bei jeder Slider-Bewegung über eine Sekunde.
         st.download_button("Ergebnis als CSV herunterladen",
-                           bilanz.to_csv(sep=";", decimal=",").encode("utf-8-sig"),
-                           file_name="simulation_15min.csv", mime="text/csv")
+                           lambda: bilanz.to_csv(sep=";", decimal=",", date_format="%Y-%m-%d %H:%M",
+                                                 float_format="%.4f").encode("utf-8-sig"),
+                           file_name="simulation_15min.csv", mime="text/csv", on_click="ignore")
 
 
 # ---------------------------------------------------------------------------

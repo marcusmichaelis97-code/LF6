@@ -2,7 +2,7 @@
 PV-Anlage mit Batteriespeicher – Simulation, Beratung & Dimensionierung
 Technikerschule, Lernfeld LF10 (Python, Pandas, Streamlit)
 
-Version 0.5 – geführter Ablauf in drei Schritten, Kosten-Nutzen-Grenzen, E-Auto-Vergleich
+Geführter Ablauf in drei Schritten:
   1. Eingaben in Reitern: Standort & Verbrauch, Dach & Module, Speicher, Preise
   2. Vorschlag: die App rechnet viele Kombinationen aus PV-Leistung und Speichergröße
      durch, schlägt die beste nach dem gewählten Ziel vor und gibt Beratungshinweise
@@ -61,57 +61,122 @@ def gehe_zu(schritt):
 # ---------------------------------------------------------------------------
 # Gecachte Rechenschritte (Streamlit rechnet nur neu, wenn sich Eingaben ändern)
 # ---------------------------------------------------------------------------
-@st.cache_data
+@st.cache_data(max_entries=3)
 def csv_laden(datei_bytes: bytes):
     return rk.lastprofil_aus_csv(io.BytesIO(datei_bytes))
 
 
-@st.cache_data
-def last_generieren(grundlast, spitze, km, ladeleistung, ladebeginn):
-    return rk.lastprofil_generieren(2025, grundlast, spitze, km, 18.0, ladeleistung, ladebeginn)
+@st.cache_data(max_entries=10)
+def last_generieren(grundlast, spitze):
+    return rk.lastprofil_generieren(2025, grundlast, spitze)
 
 
-@st.cache_data
+@st.cache_data(max_entries=20)
 def simulieren(last, anlage, speicher, kosten, standort):
     return rk.simulation(last, anlage=anlage, speicher=speicher, kosten=kosten, standort=standort)
 
 
-@st.cache_data(show_spinner="Rechne alle Kombinationen aus PV-Leistung und Speichergröße durch …")
-def optimierung(last, anlage, speicher, kosten, standort, kwp_max, speicher_max):
-    kwp_schritt = max(1, math.ceil(kwp_max / 20))
-    sp_schritt = max(1, math.ceil(speicher_max / 15))
+def raster(kwp_max, speicher_max):
+    """Suchraster für die Optimierung: bis 30 Schritte PV, bis 16 Schritte Speicher."""
+    kwp_schritt = max(1, math.ceil(kwp_max / 30))
     kwp_werte = list(range(kwp_schritt, int(kwp_max) + 1, kwp_schritt))
     if kwp_werte[-1] != kwp_max:
         kwp_werte.append(kwp_max)
+    sp_schritt = max(1, math.ceil(speicher_max / 15))
     sp_werte = list(range(0, int(speicher_max) + 1, sp_schritt)) if speicher_max > 0 else [0]
-    return rk.optimieren(last, anlage, speicher, kosten, standort, kwp_werte, sp_werte)
+    return kwp_werte, sp_werte
 
 
-@st.cache_data
+# max_entries begrenzt den Arbeitsspeicher: jede Bilanz ist rund 3 MB groß
+@st.cache_data(show_spinner="Rechne alle Kombinationen aus PV-Leistung und Speichergröße durch …", max_entries=5)
+def optimierung(last, anlage, speicher, kosten, standort, kwp_max, speicher_max):
+    return rk.optimieren(last, anlage, speicher, kosten, standort, *raster(kwp_max, speicher_max))
+
+
+@st.cache_data(max_entries=10)
 def mit_e_auto(basis, km, ladekw, ladestart):
     return basis + rk.e_auto_last(basis.index, km, 18.0, ladekw, ladestart)
 
 
-@st.cache_data(show_spinner="Rechne die optimale Anlage für verschiedene Fahrleistungen …")
-def e_auto_vergleich(basis, anlage, speicher, kosten, standort, kwp_max, speicher_max, ziel, ladekw, ladestart):
-    # gröberes Raster als bei der Hauptoptimierung, damit es schnell bleibt
-    kwp_schritt = max(1, math.ceil(kwp_max / 10))
-    kwp_werte = list(range(kwp_schritt, int(kwp_max) + 1, kwp_schritt))
-    sp_schritt = max(1, math.ceil(speicher_max / 5))
-    sp_werte = list(range(0, int(speicher_max) + 1, sp_schritt)) if speicher_max > 0 else [0]
-    return rk.e_auto_vergleich(basis, [0, 5000, 10000, 15000, 20000, 30000], anlage, speicher, kosten,
-                               standort, kwp_werte, sp_werte, ziel, 18.0, ladekw, ladestart)
+@st.cache_data(show_spinner="Rechne die optimale Anlage für verschiedene Fahrleistungen …", max_entries=5)
+def e_auto_raster(basis, anlage, speicher, kosten, standort, kwp_max, speicher_max, ladekw, ladestart):
+    # dasselbe Raster wie der Vorschlag, damit die Ergebnisse direkt vergleichbar sind.
+    # Ohne Ziel gecacht: ein Wechsel des Ziels wählt nur neu aus und rechnet nicht neu.
+    return rk.e_auto_raster(basis, [0, 5000, 10000, 15000, 20000, 30000], anlage, speicher, kosten,
+                            standort, *raster(kwp_max, speicher_max), 18.0, ladekw, ladestart)
 
 
-@st.cache_data
+@st.cache_data(max_entries=50)
 def grenzen_aktuell(last, anlage, speicher, kosten, standort, kwp_max, speicher_max):
     """Kosten-Nutzen-Grenze entlang einer Achse, die andere Größe bleibt wie eingestellt."""
     kwp_werte = sorted({*np.arange(1, kwp_max + 0.01, 1.0), anlage.leistung_kwp})
     sp_werte = sorted({*np.arange(0, speicher_max + 0.01, 1.0), speicher.kapazitaet_kwh})
-    t_kwp = rk.optimieren(last, anlage, speicher, kosten, standort, kwp_werte, [speicher.kapazitaet_kwh])
-    t_sp = rk.optimieren(last, anlage, speicher, kosten, standort, [anlage.leistung_kwp], sp_werte)
+    # beide Achsen in einem Durchlauf durch das Jahr
+    tab = rk.bewerten(last, anlage, speicher, kosten, standort,
+                      kwp_werte + [anlage.leistung_kwp] * len(sp_werte),
+                      [speicher.kapazitaet_kwh] * len(kwp_werte) + sp_werte)
+    t_kwp = tab.iloc[:len(kwp_werte)]
+    t_sp = tab.iloc[len(kwp_werte):]
     return (rk.optimum_grenze(t_kwp, "kwp", speicher.kapazitaet_kwh),
             rk.optimum_grenze(t_sp, "speicher_kwh", anlage.leistung_kwp))
+
+
+@st.cache_data(show_spinner=False, max_entries=10)
+def ertragskarte(standort, temp_koeff):
+    return rk.ertrag_nach_ausrichtung(standort, rk.Anlage(temp_koeff_prozent_pro_k=temp_koeff))
+
+
+def ausrichtung_bewerten(karte, azimut, neigung):
+    """Anteil am Bestwert für die eingestellte Ausrichtung (lineare Interpolation im Raster)."""
+    tab = karte.pivot(index="neigung_grad", columns="azimut_grad", values="anteil_prozent")
+    ertrag = karte.pivot(index="neigung_grad", columns="azimut_grad", values="spez_ertrag_kwh_kwp")
+    def interp(t):
+        je_neigung = np.array([np.interp(azimut, t.columns, zeile) for zeile in t.to_numpy()])
+        return float(np.interp(neigung, t.index, je_neigung))
+    return interp(tab), interp(ertrag)
+
+
+def ausrichtung_text(anteil):
+    if anteil >= 97:
+        return "sehr gut"
+    if anteil >= 90:
+        return "gut"
+    if anteil >= 80:
+        return "mittel"
+    return "ungünstig"
+
+
+def ertragskarte_diagramm(karte, azimut, neigung):
+    """Wärmebild: Ertrag in % vom Bestwert je Azimut und Neigung, Kreuz = eigene Ausrichtung."""
+    d = karte.copy()
+    d["Richtung"] = d["azimut_grad"].map(rk.himmelsrichtung)
+    basis = alt.Chart(d).encode(
+        x=alt.X("azimut_grad:O", title="Ausrichtung (Azimut in °, 0 = Süd, -90 = Ost, +90 = West)",
+                axis=alt.Axis(labelAngle=0, values=[-180, -135, -90, -45, 0, 45, 90, 135, 180],
+                              labelExpr="datum.value == 0 ? 'Süd 0' : datum.value == -90 ? 'Ost -90' : "
+                                        "datum.value == 90 ? 'West 90' : abs(datum.value) == 180 ? 'Nord' : "
+                                        "datum.value == -45 ? 'SO' : datum.value == 45 ? 'SW' : "
+                                        "datum.value == -135 ? 'NO' : 'NW'")),
+        y=alt.Y("neigung_grad:O", title="Neigung (°)", sort="descending"))
+    kacheln = basis.mark_rect().encode(
+        color=alt.Color("anteil_prozent:Q", title="% vom Bestwert",
+                        scale=alt.Scale(domain=[40, 70, 85, 95, 100],
+                                        range=["#d64545", "#f08c3a", "#f2c94c", "#9bd17a", "#2e9e5b"])),
+        tooltip=[alt.Tooltip("Richtung:N"), alt.Tooltip("azimut_grad:Q", title="Azimut (°)"),
+                 alt.Tooltip("neigung_grad:Q", title="Neigung (°)"),
+                 alt.Tooltip("spez_ertrag_kwh_kwp:Q", title="Ertrag (kWh/kWp)", format=".0f"),
+                 alt.Tooltip("anteil_prozent:Q", title="% vom Bestwert", format=".0f")])
+    zahlen = basis.mark_text(fontSize=9).encode(
+        text=alt.Text("anteil_prozent:Q", format=".0f"),
+        color=alt.value("#1f1f1f"))
+    # eigene Ausrichtung auf das nächste Rasterfeld setzen
+    az = karte["azimut_grad"].unique()
+    ng = karte["neigung_grad"].unique()
+    eigen = pd.DataFrame({"azimut_grad": [az[np.abs(az - azimut).argmin()]],
+                          "neigung_grad": [ng[np.abs(ng - neigung).argmin()]]})
+    markierung = alt.Chart(eigen).mark_rect(fill=None, stroke="#000", strokeWidth=3).encode(
+        x="azimut_grad:O", y="neigung_grad:O")
+    return (kacheln + zahlen + markierung).properties(height=340)
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +263,7 @@ def eingaben_lesen():
                                    "oder den Last-Generator wählen.")
         basis, warnungen = csv_laden(ss.csv_bytes)
     else:
-        basis = last_generieren(ss.e_grund, ss.e_spitze, 0, ss.e_ladekw, ss.e_ladestart)
+        basis = last_generieren(ss.e_grund, ss.e_spitze)
         warnungen = []
     ss.basis_last = basis          # Verbrauch ohne E-Auto, für Vergleich und Feinanpassung
     last = mit_e_auto(basis, ss.e_km, ss.e_ladekw, ss.e_ladestart)
@@ -208,22 +273,23 @@ def eingaben_lesen():
                        temp_koeff_prozent_pro_k=ss.e_tk)
     speicher = rk.Speicher(kapazitaet_kwh=ss.e_ang_kwh if ss.e_preisart == "Angebot" else 0.0,
                            wirkungsgrad_prozent=ss.e_wirkungsgrad)
+    if ss.e_preisart == "Angebot":
+        # ANNAHME: Der Preis wächst linear mit der Größe (13.000 € für 10 kWp = 1.300 €/kWp,
+        # auch für 6 oder 14 kWp). So kann die Optimierung mit dem Angebot rechnen.
+        if ss.e_ang_kwp <= 0 or ss.e_ang_pv_preis <= 0:
+            raise rk.EingabeFehler("Bitte im Reiter „Preise“ Leistung und Preis aus dem PV-Angebot eingeben.")
+        preis_kwp = ss.e_ang_pv_preis / ss.e_ang_kwp
+        preis_kwh = ss.e_ang_sp_preis / ss.e_ang_kwh if ss.e_ang_kwh > 0 else STD_KOSTEN.invest_speicher_eur_pro_kwh
+    else:
+        preis_kwp, preis_kwh = ss.e_preis_kwp, ss.e_preis_kwh
     kosten = rk.Kosten(strompreis_eur_kwh=ss.e_strompreis / 100,
+                       invest_pv_eur_pro_kwp=preis_kwp, invest_speicher_eur_pro_kwh=preis_kwh,
                        einspeiseverguetung_eur_kwh=ss.e_einspeisung / 100,
                        sonstige_kosten_eur=ss.e_sonstiges,
                        betriebskosten_prozent_pro_jahr=ss.e_betrieb,
                        strompreissteigerung_prozent=ss.e_steigerung,
                        nutzungsdauer_jahre=int(ss.e_dauer), zinssatz_prozent=ss.e_zins)
-    if ss.e_preisart == "Angebot":
-        if ss.e_ang_kwp <= 0 or ss.e_ang_pv_preis <= 0:
-            raise rk.EingabeFehler("Bitte im Reiter „Preise“ Leistung und Preis aus dem PV-Angebot eingeben.")
-        kosten = replace(kosten, preis_pv_gesamt_eur=ss.e_ang_pv_preis,
-                         preis_speicher_gesamt_eur=ss.e_ang_sp_preis if ss.e_ang_kwh > 0 else None)
-    else:
-        kosten = replace(kosten, invest_pv_eur_pro_kwp=ss.e_preis_kwp, invest_speicher_eur_pro_kwh=ss.e_preis_kwh)
     rk.pruefe_parameter(anlage, speicher, kosten)
-    # Für Optimierung und Feinanpassung: Preise pro kWp / kWh (Angebot wird linear umgerechnet)
-    kosten = rk.preise_pro_einheit(anlage, speicher, kosten)
     return standort, last, warnungen, anlage, speicher, kosten
 
 
@@ -288,7 +354,7 @@ def schritt_1():
                       help="Dauerverbrauch, z. B. Kühlschrank, Router, Standby")
             c2.slider("Spitzenlast (kW)", 0.0, 10.0, step=0.1, key=std("e_spitze", 1.5),
                       help="Höhe der Abendspitze, morgens 60 % und mittags 80 % davon")
-            last = last_generieren(ss.e_grund, ss.e_spitze, 0, 11.0, 18)
+            last = last_generieren(ss.e_grund, ss.e_spitze)
             st.success(f"Haushaltsverbrauch aus dem Last-Generator: {zahl(last.sum())} kWh im Jahr.", icon="✅")
 
         st.markdown("**🚗 E-Auto**" + (" (zusätzlich zur CSV)" if ss.e_quelle == "CSV-Datei" else ""))
@@ -309,11 +375,35 @@ def schritt_1():
                   help="0° = Süd, -90° = Ost, +90° = West")
         c1.slider("Neigung (°)", 0, 90, step=1, key=std("e_neigung", int(STD_ANLAGE.neigung_grad)))
         c2.number_input("Maximal mögliche PV-Leistung auf dem Dach (kWp)", 1, 100, step=1,
-                        key=std("e_kwp_max", 15),
-                        help="Grenze für den Vorschlag. Faustregel: etwa 1 kWp je 5 m² nutzbarer Dachfläche.")
+                        key=std("e_kwp_max", 30),
+                        help="Grenze für den Vorschlag. Heutige Module mit 430 bis 450 Wp brauchen etwa "
+                             "4,5 m² Dachfläche je kWp, ein Einfamilienhaus-Dach schafft oft 15 bis 30 kWp.")
+        c2.caption(f"Das entspricht etwa {zahl(ss.e_kwp_max * 4.5)} m² nutzbarer Dachfläche.")
         c2.number_input("Temperaturkoeffizient (%/K)", -1.0, 0.0, step=0.01,
                         key=std("e_tk", float(STD_ANLAGE.temp_koeff_prozent_pro_k)),
                         help="Steht im Datenblatt der Module. Typisch -0,30 bis -0,45 %/K")
+
+        st.markdown("#### 🧭 Wie wichtig sind Ausrichtung und Neigung?")
+        try:
+            ort = rk.standort_aus_plz(ss.e_plz)
+        except rk.EingabeFehler:
+            ort = STD_ORT
+        karte = ertragskarte(ort, float(ss.e_tk))
+        anteil, ertrag = ausrichtung_bewerten(karte, ss.e_azimut, ss.e_neigung)
+        bester = karte.loc[karte["anteil_prozent"].idxmax()]
+        m = st.columns(3)
+        m[0].metric("Deine Ausrichtung", f"{rk.himmelsrichtung(ss.e_azimut)}, {ss.e_neigung}°",
+                    ausrichtung_text(anteil), delta_color="off")
+        m[1].metric("Ertrag pro kWp", f"{zahl(ertrag)} kWh/Jahr",
+                    f"{zahl(anteil, 0)} % vom Bestwert", delta_color="off")
+        m[2].metric("Weniger als optimal (bei 10 kWp)", f"{zahl((bester['spez_ertrag_kwh_kwp'] - ertrag) * 10)} kWh/Jahr",
+                    help=f"Bestwert in {ort.name}: {rk.himmelsrichtung(bester['azimut_grad'])}, "
+                         f"{zahl(bester['neigung_grad'])}° mit {zahl(bester['spez_ertrag_kwh_kwp'])} kWh/kWp")
+        st.altair_chart(ertragskarte_diagramm(karte, ss.e_azimut, ss.e_neigung), width="stretch")
+        st.caption("Jedes Feld zeigt den Jahresertrag in Prozent der besten Ausrichtung am Standort. Das schwarze "
+                   "Kästchen ist deine Einstellung. Süd mit 20 bis 40° ist am besten. Ost und West liefern etwa "
+                   "10 bis 15 % weniger, dafür mehr Strom morgens und abends, wenn oft mehr verbraucht wird. "
+                   "Nordseiten und sehr steile Flächen verlieren deutlich.")
 
     with t_speicher:
         c1, c2 = st.columns(2)
@@ -421,7 +511,19 @@ def schritt_2():
     kennzahlen_vorschlag(v)
 
     st.subheader("🗣️ Beratung")
-    st.info("\n".join(f"- {h}" for h in rk.beratung(tabelle, v, float(last.sum()) * (35040 / len(last)))))
+    hinweise = rk.beratung(tabelle, v, float(last.sum()) * (35040 / len(last)))
+    karte = ertragskarte(standort, float(ss.e_tk))
+    anteil, ertrag = ausrichtung_bewerten(karte, ss.e_azimut, ss.e_neigung)
+    richtung = f"{rk.himmelsrichtung(ss.e_azimut)} mit {ss.e_neigung}° Neigung"
+    if anteil < 95:
+        hinweise.insert(0, f"Die Ausrichtung ({richtung}) bringt {zahl(anteil)} % des bestmöglichen Ertrags. "
+                           f"Bei {zahl(v['kwp'])} kWp sind das rund "
+                           f"{zahl((karte['spez_ertrag_kwh_kwp'].max() - ertrag) * v['kwp'])} kWh weniger im Jahr. Wenn möglich, "
+                           "eine besser ausgerichtete Dachfläche nutzen oder Ost und West kombinieren.")
+    else:
+        hinweise.insert(0, f"Die Ausrichtung ({richtung}) ist {ausrichtung_text(anteil)}: "
+                           f"{zahl(anteil)} % des bestmöglichen Ertrags.")
+    st.info("\n".join(f"- {h}" for h in hinweise))
 
     st.subheader("So hängt der Gewinn von der Größe ab")
     sp_auswahl = sorted({tabelle["speicher_kwh"].min(), v["speicher_kwh"],
@@ -463,13 +565,13 @@ def schritt_2():
 
     st.subheader("🚗 Was ändert sich, wenn du mehr Auto fährst?")
     st.caption(f"Für 0 bis 30.000 km im Jahr wird die beste Anlage neu gesucht (Ladebeginn {ss.e_ladestart} Uhr, "
-               "gröberes Raster). Zum Vergleich: dasselbe mit Laden ab 12 Uhr, also mit Solarstrom.")
-    if st.toggle("E-Auto-Vergleich anzeigen (dauert etwa 15 Sekunden)", key=std("e_auto_vergleich", False)):
+               "gleiches Raster wie der Vorschlag). Zum Vergleich: dasselbe mit Laden ab 12 Uhr, also mit Solarstrom.")
+    if st.toggle("E-Auto-Vergleich anzeigen (dauert wenige Sekunden)", key=std("e_auto_vergleich", False)):
         basis = ss.basis_last
-        abends = e_auto_vergleich(basis, anlage, speicher, kosten, standort, int(ss.e_kwp_max),
-                                  int(ss.e_sp_max), ziel, ss.e_ladekw, ss.e_ladestart)
-        mittags = e_auto_vergleich(basis, anlage, speicher, kosten, standort, int(ss.e_kwp_max),
-                                   int(ss.e_sp_max), ziel, ss.e_ladekw, 12)
+        abends = rk.e_auto_auswahl(e_auto_raster(basis, anlage, speicher, kosten, standort, int(ss.e_kwp_max),
+                                                 int(ss.e_sp_max), ss.e_ladekw, ss.e_ladestart), ziel)
+        mittags = rk.e_auto_auswahl(e_auto_raster(basis, anlage, speicher, kosten, standort, int(ss.e_kwp_max),
+                                                  int(ss.e_sp_max), ss.e_ladekw, 12), ziel)
         c1, c2 = st.columns(2)
         with c1:
             st.altair_chart(linien(pd.DataFrame({f"Laden ab {ss.e_ladestart} Uhr": abends.set_index("km_pro_jahr")["kwp"],
@@ -538,10 +640,11 @@ def schritt_3():
               key="f_speicher")
     sb.slider("Ausrichtung / Azimut (°)", -180, 180, step=5, key="f_azimut", help="0° = Süd, -90° = Ost, +90° = West")
     sb.slider("Neigung (°)", 0, 90, step=1, key="f_neigung")
+    f_anteil, _ = ausrichtung_bewerten(ertragskarte(standort, float(ss.e_tk)), ss.f_azimut, ss.f_neigung)
+    sb.caption(f"🧭 {rk.himmelsrichtung(ss.f_azimut)}, {ss.f_neigung}°: {zahl(f_anteil)} % vom Bestwert "
+               f"({ausrichtung_text(f_anteil)})")
     sb.slider("Strompreis (ct/kWh)", 10.0, 70.0, step=0.5, key="f_strompreis",
               help="Was wäre, wenn der Strom teurer oder billiger wird?")
-    ss.setdefault("f_km", int(ss.e_km))
-    ss.setdefault("f_ladestart", int(ss.e_ladestart))
     sb.slider("E-Auto Fahrleistung (km/Jahr)", 0, 40000, step=1000, key="f_km")
     sb.slider("E-Auto Ladebeginn (Uhr)", 0, 23, step=1, key="f_ladestart",
               help="12 Uhr = Laden mit Solarstrom")
@@ -690,9 +793,12 @@ def diagramme(bilanz, wi, speicher_kwh):
     with tab_daten:
         st.dataframe(bilanz.head(500))
         st.write(bilanz.describe())
+        # Die CSV wird erst beim Klick erzeugt (Funktion statt fertiger Daten). Vorher kostete das
+        # bei jeder Slider-Bewegung über eine Sekunde.
         st.download_button("Ergebnis als CSV herunterladen",
-                           bilanz.to_csv(sep=";", decimal=",").encode("utf-8-sig"),
-                           file_name="simulation_15min.csv", mime="text/csv")
+                           lambda: bilanz.to_csv(sep=";", decimal=",", date_format="%Y-%m-%d %H:%M",
+                                                 float_format="%.4f").encode("utf-8-sig"),
+                           file_name="simulation_15min.csv", mime="text/csv", on_click="ignore")
 
 
 # ---------------------------------------------------------------------------

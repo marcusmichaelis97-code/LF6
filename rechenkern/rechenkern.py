@@ -29,7 +29,7 @@ Konventionen
 from __future__ import annotations
 
 import io
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pandas as pd
@@ -460,14 +460,27 @@ def lastprofil_generieren(jahr: int = 2025,
     saison = 1 + 0.15 * np.cos(2 * np.pi * (tag - 15) / 365)
     p_kw = (grundlast_kw + spitzenlast_kw * spitzen) * saison
 
-    if e_auto_km_pro_jahr > 0 and e_auto_ladeleistung_kw > 0:
-        tagesbedarf = e_auto_km_pro_jahr / 365 * e_auto_verbrauch_kwh_100km / 100
-        ladedauer_h = tagesbedarf / e_auto_ladeleistung_kw
-        seit_beginn = (h - 0.125 - e_auto_ladebeginn_h) % 24
-        anteil = np.clip((ladedauer_h - seit_beginn) / VIERTELSTUNDE_H, 0, 1)
-        p_kw = p_kw + e_auto_ladeleistung_kw * anteil
+    basis = pd.Series(p_kw * VIERTELSTUNDE_H, index=zeit, name="last_kwh")
+    return basis + e_auto_last(zeit, e_auto_km_pro_jahr, e_auto_verbrauch_kwh_100km,
+                               e_auto_ladeleistung_kw, e_auto_ladebeginn_h)
 
-    return pd.Series(p_kw * VIERTELSTUNDE_H, index=zeit, name="last_kwh")
+
+def e_auto_last(zeit: pd.DatetimeIndex, km_pro_jahr: float, verbrauch_kwh_100km: float = 18.0,
+                ladeleistung_kw: float = 11.0, ladebeginn_h: float = 18.0) -> pd.Series:
+    """Ladeenergie des E-Autos je 15 Minuten (kWh) für beliebige Zeitstempel.
+    Kann auch zu einer CSV-Last addiert werden.
+
+    ANNAHME: Das Auto lädt jeden Tag ab `ladebeginn_h` mit voller Ladeleistung, bis die
+    Tagesmenge (km/365 * Verbrauch) geladen ist. Keine Ladeverluste, kein PV-Überschussladen.
+    """
+    if km_pro_jahr <= 0 or ladeleistung_kw <= 0:
+        return pd.Series(0.0, index=zeit, name="last_kwh")
+    h = zeit.hour.to_numpy() + zeit.minute.to_numpy() / 60
+    tagesbedarf = km_pro_jahr / 365 * verbrauch_kwh_100km / 100
+    ladedauer_h = tagesbedarf / ladeleistung_kw
+    seit_beginn = (h - ladebeginn_h) % 24
+    anteil = np.clip((ladedauer_h - seit_beginn) / VIERTELSTUNDE_H, 0, 1)
+    return pd.Series(ladeleistung_kw * anteil * VIERTELSTUNDE_H, index=zeit, name="last_kwh")
 
 
 # ---------------------------------------------------------------------------
@@ -627,6 +640,7 @@ def wirtschaftlichkeit(kz: dict, anlage: Anlage, speicher: Speicher, kosten: Kos
         "amortisation_dynamisch_jahre": _amortisation(tabelle["kumuliert_abgezinst_eur"].to_numpy(),
                                                        ersparnis / abzins),
         "gewinn_nach_nutzungsdauer_eur": kumuliert[-1],
+        "kapitalwert_eur": tabelle["kumuliert_abgezinst_eur"].iloc[-1],
         "tabelle": tabelle,
     }
 
@@ -656,6 +670,16 @@ def simulation(last_kwh: pd.Series,
     kosten, standort = kosten or Kosten(), standort or Standort()
     pruefe_parameter(anlage, speicher, kosten)
 
+    pv_h, pv_15, warnungen = _pv_fuer_last(last_kwh, anlage, standort, wetter)
+    bilanz = energiebilanz(pv_15, last_kwh, speicher)
+    kz = kennzahlen(bilanz, anlage, speicher)
+    wi = wirtschaftlichkeit(kz, anlage, speicher, kosten)
+    return Ergebnis(bilanz, pv_h, kz, wi, warnungen)
+
+
+def _pv_fuer_last(last_kwh: pd.Series, anlage: Anlage, standort: Standort,
+                  wetter: pd.DataFrame | None = None):
+    """PV-Erzeugung stündlich und passend zu den Zeitstempeln des Lastprofils."""
     if wetter is None:
         jahre = range(last_kwh.index[0].year, last_kwh.index[-1].year + 1)
         wetter = pd.concat([wetter_synthetisch(j, standort) for j in jahre])
@@ -665,8 +689,206 @@ def simulation(last_kwh: pd.Series,
     if pv_15.isna().any():
         warnungen.append("Für einen Teil der Zeitstempel gibt es keine Wetterdaten. Dort wird PV = 0 gesetzt.")
         pv_15 = pv_15.fillna(0)
+    return pv_h, pv_15, warnungen
 
-    bilanz = energiebilanz(pv_15, last_kwh, speicher)
-    kz = kennzahlen(bilanz, anlage, speicher)
-    wi = wirtschaftlichkeit(kz, anlage, speicher, kosten)
-    return Ergebnis(bilanz, pv_h, kz, wi, warnungen)
+
+# ---------------------------------------------------------------------------
+# 8. Optimierung der Anlagengröße
+# ---------------------------------------------------------------------------
+
+OPTIMIERUNGSZIELE = {
+    "kapitalwert": "Wirtschaftlich: größter Gewinn über die Nutzungsdauer",
+    "ausgewogen": "Ausgewogen: mehr Unabhängigkeit bei fast gleichem Gewinn",
+    "autarkie": "Unabhängig: höchste Autarkie, solange sich die Anlage noch lohnt",
+}
+ANTEIL_AUSGEWOGEN = 0.8   # ANNAHME: "ausgewogen" darf 20 % des größten Gewinns kosten
+
+
+def preise_pro_einheit(anlage: Anlage, speicher: Speicher, kosten: Kosten) -> Kosten:
+    """Rechnet Gesamtpreise aus einem Angebot in Preise pro kWp bzw. kWh um.
+
+    ANNAHME: Der Preis wächst linear mit der Größe. Ein Angebot über 13.000 € für
+    10 kWp gilt also als 1.300 €/kWp, auch für 6 oder 14 kWp. Die sonstigen Kosten
+    bleiben fest. Ohne Gesamtpreis bleiben die Richtwerte unverändert.
+    """
+    pv = kosten.invest_pv_eur_pro_kwp
+    sp = kosten.invest_speicher_eur_pro_kwh
+    if kosten.preis_pv_gesamt_eur is not None and anlage.leistung_kwp > 0:
+        pv = kosten.preis_pv_gesamt_eur / anlage.leistung_kwp
+    if kosten.preis_speicher_gesamt_eur is not None and speicher.kapazitaet_kwh > 0:
+        sp = kosten.preis_speicher_gesamt_eur / speicher.kapazitaet_kwh
+    return replace(kosten, invest_pv_eur_pro_kwp=pv, invest_speicher_eur_pro_kwh=sp,
+                   preis_pv_gesamt_eur=None, preis_speicher_gesamt_eur=None)
+
+
+def optimieren(last_kwh: pd.Series,
+               anlage: Anlage | None = None,
+               speicher: Speicher | None = None,
+               kosten: Kosten | None = None,
+               standort: Standort | None = None,
+               kwp_werte=None,
+               speicher_werte=None,
+               fortschritt=None) -> pd.DataFrame:
+    """Rechnet alle Kombinationen aus PV-Leistung und Speichergröße durch (Rastersuche).
+
+    Ausrichtung, Neigung, Wirkungsgrad und Preise kommen aus den übergebenen Objekten.
+    Preise müssen pro kWp bzw. kWh vorliegen (siehe preise_pro_einheit).
+    Standardraster: 1 bis 20 kWp in 1-kWp-Schritten, 0 bis 15 kWh in 1-kWh-Schritten.
+    `fortschritt(anteil)` wird nach jeder Zeile aufgerufen (für st.progress).
+
+    Gibt eine Tabelle mit einer Zeile je Kombination zurück. Den Vorschlag wählt
+    vorschlag_waehlen().
+    """
+    anlage, speicher = anlage or Anlage(), speicher or Speicher()
+    kosten, standort = kosten or Kosten(), standort or Standort()
+    pruefe_parameter(anlage, speicher, kosten)
+    kwp_werte = np.arange(1, 21) if kwp_werte is None else np.asarray(kwp_werte, dtype=float)
+    speicher_werte = np.arange(0, 16) if speicher_werte is None else np.asarray(speicher_werte, dtype=float)
+    if len(kwp_werte) == 0 or (kwp_werte <= 0).any():
+        raise EingabeFehler("Für die Optimierung wird mindestens eine PV-Leistung größer als 0 kWp gebraucht.")
+
+    # PV-Erzeugung ist proportional zur Leistung: einmal für 1 kWp rechnen, dann skalieren
+    _, pv_1kwp, _ = _pv_fuer_last(last_kwh, replace(anlage, leistung_kwp=1.0), standort)
+
+    zeilen = []
+    gesamt = len(kwp_werte) * len(speicher_werte)
+    for i, kwp in enumerate(kwp_werte):
+        a = replace(anlage, leistung_kwp=float(kwp))
+        pv = pv_1kwp * kwp
+        for j, kap in enumerate(speicher_werte):
+            s = replace(speicher, kapazitaet_kwh=float(kap))
+            kz = kennzahlen(energiebilanz(pv, last_kwh, s), a, s)
+            wi = wirtschaftlichkeit(kz, a, s, kosten)
+            zeilen.append({
+                "kwp": float(kwp), "speicher_kwh": float(kap),
+                "autarkiegrad_prozent": kz["autarkiegrad_prozent"],
+                "eigenverbrauchsquote_prozent": kz["eigenverbrauchsquote_prozent"],
+                "invest_eur": wi["invest_eur"],
+                "lcoe_eur_kwh": wi["lcoe_eur_kwh"],
+                "ersparnis_jahr1_eur": wi["ersparnis_jahr1_eur"],
+                "amortisation_jahre": wi["amortisation_jahre"],
+                "kapitalwert_eur": wi["kapitalwert_eur"],
+            })
+            if fortschritt is not None:
+                fortschritt((i * len(speicher_werte) + j + 1) / gesamt)
+    return pd.DataFrame(zeilen)
+
+
+def vorschlag_waehlen(tabelle: pd.DataFrame, ziel: str = "kapitalwert") -> pd.Series:
+    """Wählt aus der Optimierungstabelle die beste Kombination.
+
+    ANNAHMEN zur Auswahl:
+    * kapitalwert:   größter Kapitalwert (Ersparnis über die Nutzungsdauer, abgezinst, minus Invest)
+    * ausgewogen:    höchster Autarkiegrad unter allen Kombinationen mit mindestens 80 % des
+                     größten Kapitalwerts
+    * autarkie:      höchster Autarkiegrad unter allen Kombinationen mit Kapitalwert >= 0
+    Bei Gleichstand der Autarkie (±0,5 %-Punkte) gewinnt der größere Kapitalwert.
+    "Schnellste Amortisation" ist bewusst kein Ziel: Sie führt immer zur kleinsten Anlage
+    (1 kWp ohne Speicher), weil die ersten kWh fast ganz selbst verbraucht werden.
+    Lohnt sich keine Kombination, wird die mit dem größten Kapitalwert vorgeschlagen.
+    """
+    if ziel not in OPTIMIERUNGSZIELE:
+        raise EingabeFehler(f"Unbekanntes Optimierungsziel '{ziel}'.")
+    t = tabelle
+    if ziel in ("ausgewogen", "autarkie"):
+        bester = t["kapitalwert_eur"].max()
+        grenze = 0.0 if ziel == "autarkie" or bester <= 0 else ANTEIL_AUSGEWOGEN * bester
+        t = t[t["kapitalwert_eur"] >= grenze]
+        if not t.empty:
+            t = t[t["autarkiegrad_prozent"] >= t["autarkiegrad_prozent"].max() - 0.5]
+    if t.empty:
+        t = tabelle
+    return t.loc[t["kapitalwert_eur"].idxmax()]
+
+
+def beratung(tabelle: pd.DataFrame, vorschlag: pd.Series, last_kwh_jahr: float) -> list[str]:
+    """Verständliche Beratungshinweise zum Vorschlag (regelbasiert, ANNAHMEN in den Regeln)."""
+    hinweise = []
+    kwp, kap = vorschlag["kwp"], vorschlag["speicher_kwh"]
+    gleich_kwp = tabelle[tabelle["kwp"] == kwp].set_index("speicher_kwh")
+
+    if vorschlag["kapitalwert_eur"] < 0:
+        hinweise.append("Mit diesen Preisen lohnt sich keine der geprüften Anlagen. Prüfe Strompreis, "
+                        "Anschaffungspreis und Einspeisevergütung.")
+        return hinweise
+
+    # Speicher lohnt sich?
+    if 0 in gleich_kwp.index:
+        ohne = gleich_kwp.loc[0]
+        if kap > 0:
+            plus_autarkie = vorschlag["autarkiegrad_prozent"] - ohne["autarkiegrad_prozent"]
+            plus_geld = vorschlag["kapitalwert_eur"] - ohne["kapitalwert_eur"]
+            text = "mehr" if plus_geld >= 0 else "weniger"
+            hinweise.append(f"Der Speicher mit {kap:.0f} kWh erhöht die Autarkie um {plus_autarkie:.0f} "
+                            f"Prozentpunkte und bringt über die Nutzungsdauer rund {abs(plus_geld):,.0f} € "
+                            f"{text} als die gleiche Anlage ohne Speicher.".replace(",", "."))
+        else:
+            hinweise.append("Ein Speicher lohnt sich mit diesen Preisen nicht. Die Anlage ohne Speicher "
+                            "bringt mehr Gewinn.")
+
+    # ANNAHME Faustregel: etwa 1 kWh Speicher je 1.000 kWh Jahresverbrauch und je 1 kWp
+    faustregel = last_kwh_jahr / 1000
+    if kap > 1.5 * faustregel + 1:
+        hinweise.append(f"Der Speicher ist größer als die Faustregel (rund {faustregel:.0f} kWh bei "
+                        f"{last_kwh_jahr:,.0f} kWh Verbrauch). Er wird im Winter selten voll.".replace(",", "."))
+
+    # Rand des Suchbereichs erreicht
+    if kwp >= tabelle["kwp"].max():
+        hinweise.append(f"Der Vorschlag liegt an der Obergrenze von {kwp:.0f} kWp. Wenn das Dach mehr "
+                        "Fläche hat, könnte eine größere Anlage noch besser sein.")
+    if kap >= tabelle["speicher_kwh"].max() and kap > 0:
+        hinweise.append("Der Vorschlag liegt an der Obergrenze der Speichergröße.")
+
+    if vorschlag["eigenverbrauchsquote_prozent"] < 30:
+        hinweise.append("Weniger als 30 % des Solarstroms wird selbst genutzt. Geräte wie Waschmaschine, "
+                        "Spülmaschine oder das E-Auto mittags zu betreiben, steigert die Ersparnis.")
+    if vorschlag["amortisation_jahre"] == vorschlag["amortisation_jahre"]:  # nicht NaN
+        hinweise.append(f"Die Anlage hat sich nach etwa {vorschlag['amortisation_jahre']:.0f} Jahren bezahlt "
+                        "gemacht. Danach ist die Ersparnis Gewinn.")
+    return hinweise
+
+
+def grenznutzen(tabelle: pd.DataFrame, achse: str = "kwp", fest: float | None = None) -> pd.DataFrame:
+    """Zusätzlicher Gewinn je zusätzlicher kWp (achse="kwp") bzw. kWh Speicher
+    (achse="speicher_kwh"), während die andere Größe auf `fest` bleibt.
+
+    Ist der Wert negativ, kostet die nächste kWp/kWh mehr, als sie über die Nutzungsdauer
+    einspart: Das Kosten-Nutzen-Optimum ist überschritten.
+    """
+    andere = "speicher_kwh" if achse == "kwp" else "kwp"
+    if fest is None:
+        fest = tabelle.loc[tabelle["kapitalwert_eur"].idxmax(), andere]
+    # nächstgelegenen Rasterwert nehmen
+    werte = tabelle[andere].unique()
+    fest = werte[np.abs(werte - fest).argmin()]
+    t = tabelle[tabelle[andere] == fest].sort_values(achse)
+    schritt = t[achse].diff()
+    zusatz = t["kapitalwert_eur"].diff() / schritt
+    return pd.DataFrame({achse: t[achse].to_numpy(),
+                         "kapitalwert_eur": t["kapitalwert_eur"].to_numpy(),
+                         "zusatzgewinn_pro_einheit_eur": zusatz.to_numpy(),
+                         "autarkiegrad_prozent": t["autarkiegrad_prozent"].to_numpy()})
+
+
+def optimum_grenze(tabelle: pd.DataFrame, achse: str, fest: float) -> float:
+    """Größe auf `achse`, ab der sich jede weitere Einheit nicht mehr lohnt
+    (Maximum des Kapitalwerts bei fester anderer Größe)."""
+    g = grenznutzen(tabelle, achse, fest)
+    return float(g.loc[g["kapitalwert_eur"].idxmax(), achse])
+
+
+def e_auto_vergleich(last_ohne_auto: pd.Series, km_werte, anlage: Anlage, speicher: Speicher,
+                     kosten: Kosten, standort: Standort, kwp_werte, speicher_werte,
+                     ziel: str = "kapitalwert", verbrauch_kwh_100km: float = 18.0,
+                     ladeleistung_kw: float = 11.0, ladebeginn_h: float = 18.0) -> pd.DataFrame:
+    """Optimale Anlage für verschiedene Fahrleistungen des E-Autos.
+    Für jede Fahrleistung wird die Optimierung neu gerechnet (gröberes Raster empfohlen)."""
+    zeilen = []
+    for km in km_werte:
+        last = last_ohne_auto + e_auto_last(last_ohne_auto.index, km, verbrauch_kwh_100km,
+                                            ladeleistung_kw, ladebeginn_h)
+        tab = optimieren(last, anlage, speicher, kosten, standort, kwp_werte, speicher_werte)
+        v = vorschlag_waehlen(tab, ziel)
+        zeilen.append({"km_pro_jahr": km, "verbrauch_kwh": float(last.sum()) * 35040 / len(last),
+                       **v.to_dict()})
+    return pd.DataFrame(zeilen)

@@ -837,7 +837,8 @@ def beratung(tabelle: pd.DataFrame, vorschlag: pd.Series, last_kwh_jahr: float) 
         hinweise.append(f"Der Vorschlag liegt an der Obergrenze von {kwp:.0f} kWp. Wenn das Dach mehr "
                         "Fläche hat, könnte eine größere Anlage noch besser sein.")
     if kap >= tabelle["speicher_kwh"].max() and kap > 0:
-        hinweise.append("Der Vorschlag liegt an der Obergrenze der Speichergröße.")
+        hinweise.append(f"Der Vorschlag liegt an der Obergrenze von {kap:.0f} kWh Speicher. Wenn ein größerer "
+                        "Speicher in Frage kommt, die Grenze im Reiter „Speicher“ erhöhen.")
 
     if vorschlag["eigenverbrauchsquote_prozent"] < 30:
         hinweise.append("Weniger als 30 % des Solarstroms wird selbst genutzt. Geräte wie Waschmaschine, "

@@ -19,6 +19,8 @@ Fehleingaben lösen `EingabeFehler` mit deutscher Meldung aus (für `st.error`),
 9. **Kosten-Nutzen-Grenze** (`grenznutzen`, `optimum_grenze`): zusätzlicher Gewinn je weiterer kWp bzw. kWh, die andere Größe bleibt fest. Wird er negativ, ist das Optimum überschritten.
 10. **E-Auto** (`e_auto_last`, `e_auto_vergleich`): Ladelast wird zum Verbrauch addiert (auch zur CSV), dann wird für 0 bis 30.000 km die beste Anlage gesucht.
 
+11. **Ausrichtung** (`ertrag_nach_ausrichtung`): spezifischer Jahresertrag für Azimut −180° bis 180° (15°-Schritte) und Neigung 0° bis 90° (10°-Schritte), in Prozent vom Bestwert am Standort. Das isotrope Himmelsmodell unterschätzt die Verluste nach Norden etwas (Nordseite 30° ≈ 74 %, PVGIS zeigt eher 60 bis 65 %).
+
 ## Annahmen (bitte prüfen, im Code mit `ANNAHME` markiert)
 
 | Thema | Annahme | Standardwert |

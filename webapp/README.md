@@ -1,4 +1,4 @@
-# PV & Batteriespeicher – Streamlit-App (Version 0.5)
+# PV & Batteriespeicher – Streamlit-App (Version 0.6)
 
 ## Starten
 ```
@@ -9,7 +9,7 @@ streamlit run app.py
 Die App lädt den Rechenkern aus dem Nachbarordner `../rechenkern`. Zum Testen `../beispieldaten/verbrauch_2025_15min.csv` hochladen oder den Last-Generator wählen.
 
 ## Ablauf in drei Schritten
-1. **Eingaben** in Reitern: Standort & Verbrauch (PLZ, CSV oder Last-Generator), Dach & Module (Ausrichtung, Neigung, maximale kWp), Speicher (größte sinnvolle Größe, Wirkungsgrad), Preise (Strompreis, Einspeisevergütung, Angebot oder Richtwert, sonstige Kosten)
+1. **Eingaben** in Reitern: Standort & Verbrauch (PLZ, CSV oder Last-Generator), Dach & Module (Ausrichtung, Neigung, maximale kWp, Standard 30 kWp; Ertragskarte zeigt den Ertrag jeder Ausrichtung in % vom Bestwert), Speicher (größte sinnvolle Größe, Wirkungsgrad), Preise (Strompreis, Einspeisevergütung, Angebot oder Richtwert, sonstige Kosten)
 2. **Vorschlag**: Die App rechnet alle Kombinationen aus PV-Leistung und Speichergröße durch und schlägt je nach Ziel (wirtschaftlich, ausgewogen, unabhängig) die beste vor, mit Beratungshinweisen und Diagrammen. Ein Balkendiagramm zeigt, ab welcher kWp bzw. kWh sich jede weitere Einheit nicht mehr lohnt; ein E-Auto-Vergleich zeigt die beste Anlage für 0 bis 30.000 km (Laden abends und mittags)
 3. **Feinanpassung**: Slider in der Sidebar (kWp, Speicher, Ausrichtung, Neigung, Strompreis, E-Auto km und Ladebeginn); die Kacheln zeigen die Abweichung zum Vorschlag, ein Hinweis meldet, wenn das Kosten-Nutzen-Optimum überschritten ist
 

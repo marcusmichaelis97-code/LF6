@@ -78,7 +78,7 @@ def simulieren(last, anlage, speicher, kosten, standort):
 
 @st.cache_data(show_spinner="Rechne alle Kombinationen aus PV-Leistung und Speichergröße durch …")
 def optimierung(last, anlage, speicher, kosten, standort, kwp_max, speicher_max):
-    kwp_schritt = max(1, math.ceil(kwp_max / 20))
+    kwp_schritt = max(1, math.ceil(kwp_max / 30))
     sp_schritt = max(1, math.ceil(speicher_max / 15))
     kwp_werte = list(range(kwp_schritt, int(kwp_max) + 1, kwp_schritt))
     if kwp_werte[-1] != kwp_max:
@@ -112,6 +112,64 @@ def grenzen_aktuell(last, anlage, speicher, kosten, standort, kwp_max, speicher_
     t_sp = rk.optimieren(last, anlage, speicher, kosten, standort, [anlage.leistung_kwp], sp_werte)
     return (rk.optimum_grenze(t_kwp, "kwp", speicher.kapazitaet_kwh),
             rk.optimum_grenze(t_sp, "speicher_kwh", anlage.leistung_kwp))
+
+
+@st.cache_data(show_spinner="Berechne den Ertrag für alle Ausrichtungen …")
+def ertragskarte(standort, temp_koeff):
+    return rk.ertrag_nach_ausrichtung(standort, rk.Anlage(temp_koeff_prozent_pro_k=temp_koeff))
+
+
+def ausrichtung_bewerten(karte, azimut, neigung):
+    """Anteil am Bestwert für die eingestellte Ausrichtung (lineare Interpolation im Raster)."""
+    tab = karte.pivot(index="neigung_grad", columns="azimut_grad", values="anteil_prozent")
+    ertrag = karte.pivot(index="neigung_grad", columns="azimut_grad", values="spez_ertrag_kwh_kwp")
+    def interp(t):
+        je_neigung = np.array([np.interp(azimut, t.columns, zeile) for zeile in t.to_numpy()])
+        return float(np.interp(neigung, t.index, je_neigung))
+    return interp(tab), interp(ertrag)
+
+
+def ausrichtung_text(anteil):
+    if anteil >= 97:
+        return "sehr gut"
+    if anteil >= 90:
+        return "gut"
+    if anteil >= 80:
+        return "mittel"
+    return "ungünstig"
+
+
+def ertragskarte_diagramm(karte, azimut, neigung):
+    """Wärmebild: Ertrag in % vom Bestwert je Azimut und Neigung, Kreuz = eigene Ausrichtung."""
+    d = karte.copy()
+    d["Richtung"] = d["azimut_grad"].map(rk.himmelsrichtung)
+    basis = alt.Chart(d).encode(
+        x=alt.X("azimut_grad:O", title="Ausrichtung (Azimut in °, 0 = Süd, -90 = Ost, +90 = West)",
+                axis=alt.Axis(labelAngle=0, values=[-180, -135, -90, -45, 0, 45, 90, 135, 180],
+                              labelExpr="datum.value == 0 ? 'Süd 0' : datum.value == -90 ? 'Ost -90' : "
+                                        "datum.value == 90 ? 'West 90' : abs(datum.value) == 180 ? 'Nord' : "
+                                        "datum.value == -45 ? 'SO' : datum.value == 45 ? 'SW' : "
+                                        "datum.value == -135 ? 'NO' : 'NW'")),
+        y=alt.Y("neigung_grad:O", title="Neigung (°)", sort="descending"))
+    kacheln = basis.mark_rect().encode(
+        color=alt.Color("anteil_prozent:Q", title="% vom Bestwert",
+                        scale=alt.Scale(domain=[40, 70, 85, 95, 100],
+                                        range=["#d64545", "#f08c3a", "#f2c94c", "#9bd17a", "#2e9e5b"])),
+        tooltip=[alt.Tooltip("Richtung:N"), alt.Tooltip("azimut_grad:Q", title="Azimut (°)"),
+                 alt.Tooltip("neigung_grad:Q", title="Neigung (°)"),
+                 alt.Tooltip("spez_ertrag_kwh_kwp:Q", title="Ertrag (kWh/kWp)", format=".0f"),
+                 alt.Tooltip("anteil_prozent:Q", title="% vom Bestwert", format=".0f")])
+    zahlen = basis.mark_text(fontSize=9).encode(
+        text=alt.Text("anteil_prozent:Q", format=".0f"),
+        color=alt.value("#1f1f1f"))
+    # eigene Ausrichtung auf das nächste Rasterfeld setzen
+    az = karte["azimut_grad"].unique()
+    ng = karte["neigung_grad"].unique()
+    eigen = pd.DataFrame({"azimut_grad": [az[np.abs(az - azimut).argmin()]],
+                          "neigung_grad": [ng[np.abs(ng - neigung).argmin()]]})
+    markierung = alt.Chart(eigen).mark_rect(fill=None, stroke="#000", strokeWidth=3).encode(
+        x="azimut_grad:O", y="neigung_grad:O")
+    return (kacheln + zahlen + markierung).properties(height=340)
 
 
 # ---------------------------------------------------------------------------
@@ -309,11 +367,35 @@ def schritt_1():
                   help="0° = Süd, -90° = Ost, +90° = West")
         c1.slider("Neigung (°)", 0, 90, step=1, key=std("e_neigung", int(STD_ANLAGE.neigung_grad)))
         c2.number_input("Maximal mögliche PV-Leistung auf dem Dach (kWp)", 1, 100, step=1,
-                        key=std("e_kwp_max", 15),
-                        help="Grenze für den Vorschlag. Faustregel: etwa 1 kWp je 5 m² nutzbarer Dachfläche.")
+                        key=std("e_kwp_max", 30),
+                        help="Grenze für den Vorschlag. Heutige Module mit 430 bis 450 Wp brauchen etwa "
+                             "4,5 m² Dachfläche je kWp, ein Einfamilienhaus-Dach schafft oft 15 bis 30 kWp.")
+        c2.caption(f"Das entspricht etwa {zahl(ss.e_kwp_max * 4.5)} m² nutzbarer Dachfläche.")
         c2.number_input("Temperaturkoeffizient (%/K)", -1.0, 0.0, step=0.01,
                         key=std("e_tk", float(STD_ANLAGE.temp_koeff_prozent_pro_k)),
                         help="Steht im Datenblatt der Module. Typisch -0,30 bis -0,45 %/K")
+
+        st.markdown("#### 🧭 Wie wichtig sind Ausrichtung und Neigung?")
+        try:
+            ort = rk.standort_aus_plz(ss.e_plz)
+        except rk.EingabeFehler:
+            ort = STD_ORT
+        karte = ertragskarte(ort, float(ss.e_tk))
+        anteil, ertrag = ausrichtung_bewerten(karte, ss.e_azimut, ss.e_neigung)
+        bester = karte.loc[karte["anteil_prozent"].idxmax()]
+        m = st.columns(3)
+        m[0].metric("Deine Ausrichtung", f"{rk.himmelsrichtung(ss.e_azimut)}, {ss.e_neigung}°",
+                    ausrichtung_text(anteil), delta_color="off")
+        m[1].metric("Ertrag pro kWp", f"{zahl(ertrag)} kWh/Jahr",
+                    f"{zahl(anteil, 0)} % vom Bestwert", delta_color="off")
+        m[2].metric("Weniger als optimal (bei 10 kWp)", f"{zahl((bester['spez_ertrag_kwh_kwp'] - ertrag) * 10)} kWh/Jahr",
+                    help=f"Bestwert in {ort.name}: {rk.himmelsrichtung(bester['azimut_grad'])}, "
+                         f"{zahl(bester['neigung_grad'])}° mit {zahl(bester['spez_ertrag_kwh_kwp'])} kWh/kWp")
+        st.altair_chart(ertragskarte_diagramm(karte, ss.e_azimut, ss.e_neigung), width="stretch")
+        st.caption("Jedes Feld zeigt den Jahresertrag in Prozent der besten Ausrichtung am Standort. Das schwarze "
+                   "Kästchen ist deine Einstellung. Süd mit 20 bis 40° ist am besten. Ost und West liefern etwa "
+                   "10 bis 15 % weniger, dafür mehr Strom morgens und abends, wenn oft mehr verbraucht wird. "
+                   "Nordseiten und sehr steile Flächen verlieren deutlich.")
 
     with t_speicher:
         c1, c2 = st.columns(2)
@@ -421,7 +503,19 @@ def schritt_2():
     kennzahlen_vorschlag(v)
 
     st.subheader("🗣️ Beratung")
-    st.info("\n".join(f"- {h}" for h in rk.beratung(tabelle, v, float(last.sum()) * (35040 / len(last)))))
+    hinweise = rk.beratung(tabelle, v, float(last.sum()) * (35040 / len(last)))
+    karte = ertragskarte(standort, float(ss.e_tk))
+    anteil, ertrag = ausrichtung_bewerten(karte, ss.e_azimut, ss.e_neigung)
+    richtung = f"{rk.himmelsrichtung(ss.e_azimut)} mit {ss.e_neigung}° Neigung"
+    if anteil < 95:
+        hinweise.insert(0, f"Die Ausrichtung ({richtung}) bringt {zahl(anteil)} % des bestmöglichen Ertrags. "
+                           f"Bei {zahl(v['kwp'])} kWp sind das rund "
+                           f"{zahl((karte['spez_ertrag_kwh_kwp'].max() - ertrag) * v['kwp'])} kWh weniger im Jahr. Wenn möglich, "
+                           "eine besser ausgerichtete Dachfläche nutzen oder Ost und West kombinieren.")
+    else:
+        hinweise.insert(0, f"Die Ausrichtung ({richtung}) ist {ausrichtung_text(anteil)}: "
+                           f"{zahl(anteil)} % des bestmöglichen Ertrags.")
+    st.info("\n".join(f"- {h}" for h in hinweise))
 
     st.subheader("So hängt der Gewinn von der Größe ab")
     sp_auswahl = sorted({tabelle["speicher_kwh"].min(), v["speicher_kwh"],
@@ -538,6 +632,9 @@ def schritt_3():
               key="f_speicher")
     sb.slider("Ausrichtung / Azimut (°)", -180, 180, step=5, key="f_azimut", help="0° = Süd, -90° = Ost, +90° = West")
     sb.slider("Neigung (°)", 0, 90, step=1, key="f_neigung")
+    f_anteil, _ = ausrichtung_bewerten(ertragskarte(standort, float(ss.e_tk)), ss.f_azimut, ss.f_neigung)
+    sb.caption(f"🧭 {rk.himmelsrichtung(ss.f_azimut)}, {ss.f_neigung}°: {zahl(f_anteil)} % vom Bestwert "
+               f"({ausrichtung_text(f_anteil)})")
     sb.slider("Strompreis (ct/kWh)", 10.0, 70.0, step=0.5, key="f_strompreis",
               help="Was wäre, wenn der Strom teurer oder billiger wird?")
     ss.setdefault("f_km", int(ss.e_km))

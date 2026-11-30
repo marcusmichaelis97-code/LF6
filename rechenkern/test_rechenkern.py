@@ -256,3 +256,13 @@ def test_mehr_autofahren_vergroessert_optimum(last):
                             [2, 6, 10, 14, 18], [0, 6, 12], ladebeginn_h=12)
     assert v["kwp"].iloc[1] > v["kwp"].iloc[0]
     assert v["verbrauch_kwh"].iloc[1] - v["verbrauch_kwh"].iloc[0] == pytest.approx(5400, rel=1e-3)
+
+
+def test_ertrag_nach_ausrichtung():
+    k = rk.ertrag_nach_ausrichtung(azimut_werte=[-90, 0, 90, 180], neigung_werte=[0, 30, 90])
+    bester = k.loc[k["anteil_prozent"].idxmax()]
+    assert bester["azimut_grad"] == 0 and bester["neigung_grad"] == 30
+    wert = lambda az, ng: k[(k.azimut_grad == az) & (k.neigung_grad == ng)]["anteil_prozent"].iloc[0]
+    assert wert(180, 30) < wert(-90, 30) < 100
+    assert wert(0, 0) == pytest.approx(wert(180, 0))   # waagerecht: Richtung egal
+    assert rk.himmelsrichtung(0) == "Süd" and rk.himmelsrichtung(-90) == "Ost" and rk.himmelsrichtung(180) == "Nord"

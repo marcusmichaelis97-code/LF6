@@ -516,18 +516,23 @@ def energiebilanz(pv_kwh: pd.Series, last_kwh: pd.Series, speicher: Speicher) ->
     direkt = np.minimum(pv, last)
     rest = pv - last                                      # >0 Überschuss, <0 Bedarf
 
-    for i in range(n):
-        r = rest[i]
-        if r > 0:
-            l = min(r, p_max, (kap - soc) / eta_l)
-            soc += l * eta_l
-            laden[i] = l
-        elif r < 0:
-            e = min(-r, p_max, (soc - soc_min) * eta_e)
-            e = max(e, 0.0)
-            soc -= e / eta_e
-            entladen[i] = e
-        soc_verlauf[i] = soc
+    if kap > 0:
+        # Python-Listen statt NumPy-Einzelzugriffe: etwa doppelt so schnell in der Schleife
+        rest_l = rest.tolist()
+        laden_l, entladen_l, soc_l = [0.0] * n, [0.0] * n, [0.0] * n
+        for i in range(n):
+            r = rest_l[i]
+            if r > 0:
+                l = min(r, p_max, (kap - soc) / eta_l)
+                soc += l * eta_l
+                laden_l[i] = l
+            elif r < 0:
+                e = min(-r, p_max, (soc - soc_min) * eta_e)
+                if e > 0:
+                    soc -= e / eta_e
+                    entladen_l[i] = e
+            soc_l[i] = soc
+        laden, entladen, soc_verlauf = np.array(laden_l), np.array(entladen_l), np.array(soc_l)
 
     einspeisung = np.maximum(rest, 0) - laden
     netzbezug = np.maximum(-rest, 0) - entladen
@@ -893,3 +898,35 @@ def e_auto_vergleich(last_ohne_auto: pd.Series, km_werte, anlage: Anlage, speich
         zeilen.append({"km_pro_jahr": km, "verbrauch_kwh": float(last.sum()) * 35040 / len(last),
                        **v.to_dict()})
     return pd.DataFrame(zeilen)
+
+
+# ---------------------------------------------------------------------------
+# 9. Einfluss von Ausrichtung und Neigung
+# ---------------------------------------------------------------------------
+
+def ertrag_nach_ausrichtung(standort: Standort | None = None, anlage: Anlage | None = None,
+                            azimut_werte=None, neigung_werte=None, jahr: int = 2025) -> pd.DataFrame:
+    """Spezifischer Jahresertrag (kWh/kWp) für viele Kombinationen aus Azimut und Neigung.
+
+    Spalte `anteil_prozent` = Ertrag im Verhältnis zur besten Kombination am Standort.
+    Damit lässt sich zeigen, wie stark Ausrichtung und Neigung den Ertrag beeinflussen.
+    """
+    standort, anlage = standort or Standort(), anlage or Anlage()
+    azimut_werte = np.arange(-180, 181, 15) if azimut_werte is None else azimut_werte
+    neigung_werte = np.arange(0, 91, 10) if neigung_werte is None else neigung_werte
+    wetter = wetter_synthetisch(jahr, standort)
+    zeilen = []
+    for az in azimut_werte:
+        for ng in neigung_werte:
+            a = replace(anlage, leistung_kwp=1.0, azimut_grad=float(az), neigung_grad=float(ng))
+            zeilen.append({"azimut_grad": float(az), "neigung_grad": float(ng),
+                           "spez_ertrag_kwh_kwp": pv_ertrag_stuendlich(wetter, a, standort)["pv_kwh"].sum()})
+    t = pd.DataFrame(zeilen)
+    t["anteil_prozent"] = t["spez_ertrag_kwh_kwp"] / t["spez_ertrag_kwh_kwp"].max() * 100
+    return t
+
+
+def himmelsrichtung(azimut_grad: float) -> str:
+    """Azimut (0 = Süd, -90 = Ost, +90 = West) als Himmelsrichtung."""
+    namen = ["Nord", "Nordost", "Ost", "Südost", "Süd", "Südwest", "West", "Nordwest", "Nord"]
+    return namen[int(round((azimut_grad + 180) / 45))]

@@ -1,6 +1,6 @@
 # Rechenkern PV + Batterie: Annahmen und Aufbau
 
-Dateien: `rechenkern.py` (der Kern), `test_rechenkern.py` (25 Tests, `python -m pytest -q`), `beispiel.py` (Beispielrechnung).
+Dateien: `rechenkern.py` (der Kern), `test_rechenkern.py` (29 Tests, `python -m pytest -q`), `beispiel.py` (Beispielrechnung).
 Nur NumPy und Pandas, kein Streamlit. Die App ruft `simulation()` oder die Einzelschritte auf.
 Fehleingaben lösen `EingabeFehler` mit deutscher Meldung aus (für `st.error`), Kleinigkeiten in der CSV kommen als Warnungsliste zurück (für `st.warning`).
 
@@ -13,6 +13,8 @@ Fehleingaben lösen `EingabeFehler` mit deutscher Meldung aus (für `st.error`),
 5. **Energiebilanz** (`energiebilanz`): chronologisch je Viertelstunde. PV deckt zuerst die Last, Überschuss lädt die Batterie, Rest wird eingespeist. Bei Bedarf entlädt erst die Batterie, dann Netzbezug.
 6. **Kennzahlen**: Autarkiegrad = (Last − Netzbezug) / Last. Eigenverbrauchsquote = (PV − Einspeisung) / PV.
 7. **Wirtschaftlichkeit**: LCOE = (Invest + abgezinste Betriebskosten) / abgezinste PV-Erzeugung. Amortisation statisch und abgezinst, aus jährlicher Ersparnis (vermiedener Netzbezug × Strompreis + Einspeisung × Vergütung − Betriebskosten).
+
+8. **Optimierung** (`optimieren`, `vorschlag_waehlen`, `beratung`): Rastersuche über PV-Leistung (Standard 1–20 kWp) und Speichergröße (0–15 kWh). Die PV-Erzeugung wird einmal für 1 kWp gerechnet und skaliert, je Kombination läuft die volle 15-Minuten-Bilanz. Ein Jahr mit rund 300 Kombinationen dauert etwa 6 Sekunden.
 
 ## Annahmen (bitte prüfen, im Code mit `ANNAHME` markiert)
 
@@ -41,6 +43,12 @@ Fehleingaben lösen `EingabeFehler` mit deutscher Meldung aus (für `st.error`),
 | Betriebskosten | vom Invest | 1,5 % pro Jahr |
 | Nutzungsdauer, Zins | kein Batterietausch | 20 Jahre, 3 % |
 | Degradation | | 0,5 % pro Jahr |
+| Preise bei anderer Größe | Angebot wird linear in €/kWp bzw. €/kWh umgerechnet, sonstige Kosten bleiben fest | |
+| Ziel „Wirtschaftlich“ | größter Kapitalwert (abgezinste Ersparnis minus Invest) | |
+| Ziel „Ausgewogen“ | höchste Autarkie mit mindestens 80 % des größten Kapitalwerts | |
+| Ziel „Unabhängig“ | höchste Autarkie mit Kapitalwert ≥ 0 | |
+| Kein Ziel „schnellste Amortisation“ | führt immer zur kleinsten Anlage, daher nicht angeboten | |
+| Beratung | Regeln: Nutzen des Speichers, Faustregel 1 kWh Speicher je 1.000 kWh Verbrauch, Obergrenze erreicht, Eigenverbrauch < 30 % | |
 | Last-Generator | Spitzen 7, 12, 19 Uhr (60/80/100 %), Winter +15 %, E-Auto lädt täglich ab Ladebeginn mit voller Leistung | Grundlast 0,15 kW, Spitze 1,5 kW, 18 kWh/100 km, 11 kW ab 18 Uhr |
 
 ## Ergebnis mit der Beispiel-CSV (4.000 kWh, 10 kWp Süd 30°)

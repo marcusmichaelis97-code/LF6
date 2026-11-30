@@ -185,3 +185,44 @@ def test_negative_preise_werden_abgelehnt():
         rk.pruefe_parameter(rk.Anlage(), rk.Speicher(), rk.Kosten(preis_speicher_gesamt_eur=-1))
     with pytest.raises(rk.EingabeFehler, match="Einspeisevergütung"):
         rk.pruefe_parameter(rk.Anlage(), rk.Speicher(), rk.Kosten(einspeiseverguetung_eur_kwh=-0.01))
+
+
+@pytest.fixture(scope="module")
+def optitabelle(last):
+    return rk.optimieren(last, kwp_werte=[2, 6, 10, 14], speicher_werte=[0, 4, 8, 12])
+
+
+def test_optimierung_raster_und_konsistenz(last, optitabelle):
+    assert len(optitabelle) == 16
+    # eine Zeile muss genau einer Einzelsimulation entsprechen
+    z = optitabelle[(optitabelle.kwp == 10) & (optitabelle.speicher_kwh == 8)].iloc[0]
+    e = rk.simulation(last, anlage=rk.Anlage(leistung_kwp=10), speicher=rk.Speicher(kapazitaet_kwh=8))
+    assert z["autarkiegrad_prozent"] == pytest.approx(e.kennzahlen["autarkiegrad_prozent"], rel=1e-9)
+    assert z["kapitalwert_eur"] == pytest.approx(e.wirtschaft["kapitalwert_eur"], rel=1e-9)
+
+
+def test_vorschlag_ziele(optitabelle):
+    w = rk.vorschlag_waehlen(optitabelle, "kapitalwert")
+    a = rk.vorschlag_waehlen(optitabelle, "ausgewogen")
+    u = rk.vorschlag_waehlen(optitabelle, "autarkie")
+    assert w["kapitalwert_eur"] == optitabelle["kapitalwert_eur"].max()
+    assert a["kapitalwert_eur"] >= rk.ANTEIL_AUSGEWOGEN * w["kapitalwert_eur"] - 1e-9
+    assert w["autarkiegrad_prozent"] <= a["autarkiegrad_prozent"] <= u["autarkiegrad_prozent"]
+    assert u["kapitalwert_eur"] >= 0
+    with pytest.raises(rk.EingabeFehler):
+        rk.vorschlag_waehlen(optitabelle, "gibtsnicht")
+
+
+def test_beratung_liefert_hinweise(optitabelle):
+    v = rk.vorschlag_waehlen(optitabelle, "autarkie")
+    hinweise = rk.beratung(optitabelle, v, 4000)
+    assert hinweise and all(isinstance(h, str) for h in hinweise)
+    teuer = optitabelle.assign(kapitalwert_eur=-1.0)
+    assert "lohnt sich keine" in rk.beratung(teuer, teuer.iloc[0], 4000)[0]
+
+
+def test_angebot_wird_pro_einheit_umgerechnet():
+    k = rk.preise_pro_einheit(rk.Anlage(leistung_kwp=8), rk.Speicher(kapazitaet_kwh=5),
+                              rk.Kosten(preis_pv_gesamt_eur=12000, preis_speicher_gesamt_eur=3000))
+    assert k.invest_pv_eur_pro_kwp == 1500 and k.invest_speicher_eur_pro_kwh == 600
+    assert k.preis_pv_gesamt_eur is None and k.preis_speicher_gesamt_eur is None

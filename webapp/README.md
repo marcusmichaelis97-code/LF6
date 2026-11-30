@@ -1,4 +1,4 @@
-# PV & Batteriespeicher – Streamlit-App (Version 0.3)
+# PV & Batteriespeicher – Streamlit-App (Version 0.4)
 
 ## Starten
 ```
@@ -7,6 +7,11 @@ cd webapp
 streamlit run app.py
 ```
 Die App lädt den Rechenkern aus dem Nachbarordner `../rechenkern`. Zum Testen `../beispieldaten/verbrauch_2025_15min.csv` hochladen oder den Last-Generator wählen.
+
+## Ablauf in drei Schritten
+1. **Eingaben** in Reitern: Standort & Verbrauch (PLZ, CSV oder Last-Generator), Dach & Module (Ausrichtung, Neigung, maximale kWp), Speicher (größte sinnvolle Größe, Wirkungsgrad), Preise (Strompreis, Einspeisevergütung, Angebot oder Richtwert, sonstige Kosten)
+2. **Vorschlag**: Die App rechnet alle Kombinationen aus PV-Leistung und Speichergröße durch und schlägt je nach Ziel (wirtschaftlich, ausgewogen, unabhängig) die beste vor, mit Beratungshinweisen und Diagrammen
+3. **Feinanpassung**: Slider in der Sidebar (kWp, Speicher, Ausrichtung, Neigung, Strompreis); die Kacheln zeigen die Abweichung zum Vorschlag
 
 ## Was die App kann
 - Standort per Postleitzahl (Koordinaten und Sonneneinstrahlung der Region)
